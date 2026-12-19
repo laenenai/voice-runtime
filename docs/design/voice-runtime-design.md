@@ -1,21 +1,28 @@
 # voice-runtime: design
 
-- **Status:** draft for review, 2026-12-19. Nothing is built before the
-  runtime lead and the first host's lead accept this document and the
-  contract text in §4. Sections marked **Owner** in §14 wait for the product
-  owner.
-- **Repository:** `github.com/laenenai/voice-runtime` (public).
+- **Status:** draft 2, 2026-12-19. Draft 1 (8f35801) was reviewed twice
+  (an independent review and a host review), both "accept with changes";
+  this draft applies them. Appendix A maps each finding to its change.
+  Nothing is built before the runtime lead and the first host's lead accept
+  this document and the contract text in §4. One question waits for the
+  owner (§14 Q2), marked **pending owner decision Q2** where it applies.
+- **Repository:** `github.com/laenenai/voice-runtime` (public, MIT).
 - **Binding companions:** `AGENTS.md` (how implementers work), `CONVENTIONS.md`
   (house style), `mise.toml` (tool pins and task names).
 - **Words used here:**
   - **host**: the application that owns the conversation, the person and every
     decision. It creates the room, dispatches the worker and produces the
     answers.
-  - **worker**: this repository's process. It joins a LiveKit room for one
-    host session at a time per job.
+  - **worker**: this repository's process. Each job handles one host session.
   - **person**: the human talking.
-  - **item**: one thing the worker speaks: a reply segment or a prompt.
+  - **item**: one thing the worker speaks: a reply segment, a prompt, a
+    farewell or a fixed prompt. Every item has an id.
   - **utterance**: one finished turn of the person's speech, as text.
+  - **pass**: a short-lived bearer credential the host issues to the worker
+    for one session, bound to the worker's client certificate (§4.3).
+  - **service-caller listener**: a host endpoint that accepts only
+    machine-to-machine calls over mutual TLS, only `POST`, and is never
+    reachable as a public route.
 
 ## 1. Purpose
 
@@ -23,9 +30,11 @@ voice-runtime lets a person talk to a host application's assistant in real
 time. It is a LiveKit Agents worker, written in Python, that:
 
 1. joins a LiveKit room when the host dispatches it;
-2. turns the person's speech into text with a self-hosted Whisper engine;
+2. turns the person's speech into text with the configured speech-to-text
+   engine (self-hosted Whisper is the reference);
 3. hands that text, verbatim, to the host;
-4. speaks the host's replies with a self-hosted Kokoro engine;
+4. speaks the host's replies with the configured text-to-speech engine
+   (self-hosted Kokoro is the reference);
 5. handles turn-taking: it detects the end of a turn, stops speaking at once
    when the person interrupts, and reports exactly what was played.
 
@@ -38,16 +47,18 @@ prompts in the language-model sense, and no knowledge of any host.
 1. **Natural turn-taking** in cars, on phones and in browsers: end-of-turn
    detection, barge-in, and no reaction to the worker's own voice. Echo is
    cancelled on the client (§5.6).
-2. **Low latency.** From the end of the person's speech to the first reply
-   audio: **p50 ≤ 1.2 s, p95 ≤ 2.0 s**, provided the host's first reply
-   segment arrives within 600 ms of `PostUtterance` returning. The budget is
-   in §7.6.
+2. **Low latency,** with targets set by measurement (§7.6): the provisional
+   target is p50 ≤ 1.2 s and p95 ≤ 2.0 s from the end of the person's speech
+   to the first reply audio, measured at the worker, with the host's first
+   segment within 600 ms. Task R6's load test turns that into the committed
+   objective or changes it.
 3. **A small, versioned, app-neutral host contract,** `voice-host-v1`, with
    conformance tests that run on both sides (§4).
 4. **Enterprise grade** from the first release:
-   - workload identity (mTLS), with no secrets in the repository;
-   - a hashed lockfile and audited dependencies;
-   - no content in logs, metrics or traces, proven by a canary;
+   - workload identity (mTLS) with certificate-bound passes, and no secrets in
+     the repository;
+   - locked, checksummed and audited dependencies and tools;
+   - no content in logs, metrics, traces or crash output, proven by a canary;
    - a time limit on every external call and defined failure behaviour, with
      no silent fallback.
 5. **Every part testable on its own** with fakes, and one command to run the
@@ -61,10 +72,11 @@ prompts in the language-model sense, and no knowledge of any host.
 - Telephony (SIP), wake words, speaker diarisation, voice cloning.
 - Partial (interim) transcripts sent to the host.
 - A client SDK. Clients use LiveKit's own SDKs.
-- Hosted speech providers. The adapters speak an OpenAI-compatible HTTP
-  protocol, so a provider is a configuration choice, but the runtime is
-  tested and supported only with the self-hosted reference engines (§14 Q2).
+- Moving a live session to another worker (§7.4, §14 Q3).
 - Training or tuning speech models.
+
+Whether a vetted hosted speech provider is supported is **pending owner
+decision Q2** (§5.8).
 
 ### 1.3 Anti-goals: it fails even if it works
 
@@ -75,7 +87,7 @@ prompts in the language-model sense, and no knowledge of any host.
   corrects or filters the person's words or the host's spoken text. It only
   normalises whitespace and Unicode form (§4.6).
 - **It keeps or leaks content.** Audio, transcripts or reply text in a log,
-  metric label, span, error message, file or crash dump.
+  metric label, span, error message, file, temp file or crash dump.
 - **It switches engines quietly.** A fallback to another engine, model,
   voice or provider that nobody configured, or LiveKit's cloud inference
   used without being asked.
@@ -91,10 +103,10 @@ prompts in the language-model sense, and no knowledge of any host.
       │ (1) "start voice"         │ (2) dispatch:                 │   │      │ (5) HTTP
       ▼                           │     agent_name + metadata     │   │      ▼
     host ─────────────────────────┘     {contract, claim_code}    │   │   STT engine
-      ▲  ▲                                                        │   │   (whisper.cpp)
-      │  └─(3) RedeemClaim, RenewPass, PostUtterance, ────────────┘   │   TTS engine
-      │       ReportPlayback, EndSession  [Connect, POST, mTLS]       │   (Kokoro)
-      └──(4) reply stream  [SSE, bearer pass] ────────────────────────┘
+      ▲  ▲                                                        │   │   TTS engine
+      │  └─(3) RedeemClaim, RenewPass, PostUtterance, ────────────┘   │
+      │       ReportPlayback, EndSession  [Connect, POST, mTLS, pass] │
+      └──(4) reply stream  [SSE, mTLS, pass] ─────────────────────────┘
 ```
 
 1. The client asks the host to start voice. The host checks access, creates a
@@ -102,12 +114,14 @@ prompts in the language-model sense, and no knowledge of any host.
    with an opaque participant identity, and mints a **claim code**.
 2. The host dispatches the worker through LiveKit's explicit agent dispatch,
    naming the worker's `agent_name`. The dispatch metadata carries the
-   contract name, the claim code and, optionally, a W3C `traceparent`. Nothing
-   else: no host credential passes through LiveKit.
-3. The worker redeems the claim with the host over mutual TLS and gets a
-   short-lived **pass** that authorises this one session.
+   contract name, the claim code and, optionally, a W3C `traceparent`.
+   Nothing else: no host credential passes through LiveKit.
+3. The worker joins the room, then redeems the claim with the host over
+   mutual TLS, naming its own agent participant identity. The host checks
+   through LiveKit's room API that this agent is in that room, and returns a
+   **pass** bound to the worker's client certificate.
 4. The worker reads the host's replies from a server-sent event stream that
-   serves this session's person only.
+   serves this session's person only, with the same pass and certificate.
 5. The worker calls the speech engines over HTTP.
 
 **One deployment serves exactly one host.** The host's service URL, stream
@@ -119,34 +133,36 @@ host, which is cheap.
 
 ### 2.1 Third-party components
 
-All are used off the shelf, pinned exactly in `versions.lock.toml` (engines,
-servers, models, with checksums) or `uv.lock` (Python packages, with hashes).
+All are used off the shelf and pinned exactly: Python packages in `uv.lock`
+(with hashes), tool binaries in `mise.lock` (with checksums), engines,
+servers and models in `versions.lock.toml` (with commit SHAs, image digests
+and file checksums).
 
 | Component | Used for | Pinned at design time |
 |---|---|---|
 | LiveKit server | media, explicit dispatch, TURN in production | 1.14.1 (2026-12-16) |
-| `livekit-agents` (Python) | room participation, Silero VAD, the turn detector, interruption, playout tracking, drain, load reporting | 1.9.6 (2026-12-18); the release that ships the local `v1-mini` turn detector |
-| whisper.cpp server | speech to text: reference engine on every platform | v1.9.6 (2026-11-23) |
-| Kokoro-FastAPI | text to speech: reference engine | v0.10.0 (2026-11-08) |
-| Models | Whisper `large-v3-turbo` (dev, production), `base.en` (CI); Kokoro-82M with one reference voice; Silero VAD; the turn detector's `v1-mini` weights | by SHA-256 in `versions.lock.toml` |
+| `livekit-agents` (Python, Apache-2.0) | room participation, Silero VAD, the turn detector, interruption, playout tracking, drain, load reporting | 1.9.6 (2026-12-18); task S0 confirms the local turn detector at this release (§5.6) |
+| whisper.cpp server (MIT) | speech to text: the reference engine | the commit SHA of tag v1.9.6 (2026-11-23), built from source |
+| Kokoro-FastAPI (Apache-2.0) | text to speech: the reference engine | v0.10.0 (2026-11-08): image by digest; native dev install by commit SHA |
+| Models | Whisper `large-v3-turbo` (dev, production), `base.en` (CI); Kokoro-82M (Apache-2.0) with one reference voice; Silero VAD (MIT); LiveKit's turn-detector weights (LiveKit Model License, §9.4) | SHA-256 in `versions.lock.toml` |
 
-Each pin is checked again when the first task lands, and only versions at
-least 14 days old are taken (§9.4).
+Each pin is re-checked when task M1 lands, and only versions at least 14 days
+old are taken (§9.4).
 
-### 2.2 Engine choice
+### 2.2 Reference engines
 
-- **Speech to text: whisper.cpp server, everywhere.** One engine for Apple
-  Silicon (Metal), NVIDIA (CUDA) and CPU, one C++ binary with no Python or CUDA
-  wheel stack in the supply chain, and its server already accepts the
-  multipart transcription request the adapter sends. faster-whisper
-  (CTranslate2) is faster on NVIDIA GPUs and is the usual server choice
-  [S7][S8], but it brings a CUDA and cuDNN Python stack and a community-
-  maintained HTTP wrapper, and the gain matters for batch transcription more
-  than for short turns. **Decision:** whisper.cpp for v1; we measure p95 STT
-  time at the target load in the load test and revisit only if it breaks the
-  latency budget (§7.6). The adapter's wire protocol is the same for both, so
-  a switch is a deployment change plus a conformance run, not code.
-- **whisper.cpp facts that the design depends on** (checked in its
+- **Speech to text: whisper.cpp server.** One engine for Apple Silicon
+  (Metal), NVIDIA (CUDA) and CPU, one C++ binary with no Python or CUDA wheel
+  stack in the supply chain, and its server already accepts the multipart
+  transcription request the adapter sends. faster-whisper (CTranslate2) is
+  faster on NVIDIA GPUs and is the common server choice [S7][S8], but it
+  brings a CUDA and cuDNN Python stack and a community-maintained HTTP
+  wrapper, and the gain matters more for batch transcription than for short
+  turns. **Decision for v1:** whisper.cpp; the R6 load test measures p95 STT
+  time and we revisit only if it breaks the latency objective. The adapter's
+  wire protocol is the same for both, so a switch would be a deployment
+  change plus a conformance run, not code.
+- **whisper.cpp facts that the design depends on** (checked in
   `examples/server/server.cpp` at the pinned tag):
   - its default port is **8080**; we always pass `--port` from the
     environment and never use 8080 (§6.3);
@@ -156,11 +172,14 @@ least 14 days old are taken (§9.4).
     with `-pp`; both stay off, and the canary proves it;
   - it prints `Received request: <filename>` for each request, so the
     adapter always sends the fixed filename `audio.wav`;
+  - `--convert` shells out to ffmpeg and writes temporary files; it stays
+    off, and the adapter always sends 16 kHz mono 16-bit WAV, which needs no
+    conversion;
   - it has no authentication, so it is reachable only from worker pods
-    (NetworkPolicy) or on loopback (§9.6).
+    (NetworkPolicy) or on loopback (§9.7).
 - **Text to speech: Kokoro-FastAPI.** OpenAI-compatible `/v1/audio/speech`
-  with streamed PCM, CPU and GPU images, Apache-2.0, actively maintained
-  [S9][S10]. Facts the design depends on:
+  with streamed PCM, CPU and GPU images, actively maintained [S9][S10].
+  Facts the design depends on:
   - its log level defaults to **DEBUG** (`API_LOG_LEVEL`), and at INFO it logs
     the first 50 characters of every text chunk it synthesises
     (`text_processor.py`). The reference configuration sets
@@ -172,12 +191,14 @@ least 14 days old are taken (§9.4).
     never sets it, and the engine's filesystem is read-only apart from a
     tmpfs;
   - it supports API keys (`API_KEYS`); the reference deployment sets one, and
-    the worker reads it from a file.
+    the worker reads it from a file;
+  - its phonemiser uses espeak-ng (GPL-3.0); see §9.4 for why that is
+    outside our distribution.
 
-## 3. What the runtime guarantees (the contract's promises)
+## 3. What the runtime guarantees
 
 These are the properties a host relies on. Each is tested (§8) and each is
-in the contract text (§4).
+a rule in the contract text (§4).
 
 1. **Speech only.** No model, no tools, no prompts. A dependency test proves
    it (§9.3).
@@ -185,16 +206,19 @@ in the contract text (§4).
    whitespace and NFC normalisation. Every item is spoken as sent.
 3. **Truthful playback facts.** The worker never reports an item as completed
    unless all of its audio was played out to the room, and always reports
-   what was cut off and why (§4.5).
+   what was cut off or dropped and why (§4.5).
 4. **Stateless.** Nothing survives the session: no files, no cache of text or
    audio, no state between sessions.
 5. **Asker only.** It reads replies only from the stream the host returned
-   for this session, and listens only to the participant identity the host
-   named.
-6. **No content in telemetry,** proven by a canary across the worker and the
-   reference LiveKit and engine configurations.
+   for this session, and listens only to the microphone track of the
+   participant identity the host named. Everything else in the room is
+   ignored (§5.6).
+6. **No content in telemetry or crash output,** proven by a canary across the
+   worker and the reference LiveKit and engine configurations.
 7. **No silent fallback.** A failing engine ends the session with a reason
    the host sees, after a fixed spoken notice.
+8. **It always says goodbye.** On every path after a pass is held, the worker
+   sends `EndSession` before it leaves the room (§5.3).
 
 ## 4. Host contract: `voice-host-v1`
 
@@ -204,14 +228,16 @@ The contract lives in `docs/contracts/voice-host-v1/`:
 
 | Path | What |
 |---|---|
-| `README.md` | the normative text: every MUST in this section, with numbered rules (`VH-1` …) that conformance cases cite |
+| `README.md` | the normative text: definitions (host, worker, pass, service-caller listener, item), every MUST in this section as numbered rules (`VH-…`) that conformance cases cite |
 | `proto/laenenai/voicehost/v1/host.proto` | `VoiceHostService`: the unary calls the host serves |
 | `proto/laenenai/voicehost/v1/events.proto` | `ReplyEvent`: the reply stream's event payloads |
 | `proto/laenenai/voicehost/v1/dispatch.proto` | `DispatchMetadata`: the dispatch metadata, in proto-JSON |
+| `proto/laenenai/voicehost/v1/testing.proto` | `VoiceHostTestService`: the test-only hooks host-side conformance needs (§4.11) |
 | `proto/buf.yaml` | lint `STANDARD` + `COMMENTS`; breaking `FILE` |
 | `conformance/tests.yaml` | the cases, each tagged `runtime`, `host` or `both`, each citing rules |
 | `conformance/tests.json` | generated from `tests.yaml` (`mise run generate`), committed |
-| `fixtures/` | canonical request, response and event examples in proto-JSON |
+| `fixtures/` | canonical requests, responses and events in proto-JSON |
+| `.gitattributes` | `* text eol=lf`, so the content digest is the same on every checkout |
 
 - **Protobuf is the single source.** The unary calls use Connect. The reply
   stream is SSE whose `data:` lines are the proto-JSON encoding of
@@ -226,16 +252,25 @@ The contract lives in `docs/contracts/voice-host-v1/`:
 
 ### 4.2 Versioning, pinning and compatibility
 
-- **`CONTRACT_COMMIT`.** A host pins the contract by the commit of the
-  contract directory: `git log -1 --format=%H -- docs/contracts/voice-host-v1`.
-  `mise run generate` writes that value into
-  `src/voice_runtime/contract/__init__.py` as `CONTRACT_COMMIT`, beside
+- **Pin by content, not by commit.** A git commit is not a stable name:
+  squash merges and rebases rewrite it, and a commit cannot name itself. The
+  contract's pin is its **content digest**:
+  - list every regular file under `docs/contracts/voice-host-v1/`, by POSIX
+    path relative to that directory, sorted by the UTF-8 bytes of the path;
+  - write one line per file, `<lowercase hex SHA-256 of the file's bytes>
+    <two spaces> <path>\n` (the `sha256sum` format);
+  - the digest is `sha256:` plus the hex SHA-256 of those lines.
+  `scripts/contract_digest.py` computes it; its algorithm is also stated in
+  the contract README with a test vector, so a host can recompute it in any
+  language.
+- **`CONTRACT_DIGEST`.** `mise run generate` writes the digest into
+  `src/voice_runtime/contract/__init__.py` as `CONTRACT_DIGEST`, beside
   `CONTRACT = "voice-host-v1"`; `mise run gen-check` fails when it is stale.
-  Because the constant lives outside the directory, writing it does not move
-  the directory's commit.
-- **Accepted commits** are listed in `docs/contracts/ACCEPTED.toml` (outside
-  the directory, for the same reason): each entry has the commit, the date
-  and who accepted it. `buf breaking` runs against the latest accepted commit.
+- **Accepted versions** are listed in `docs/contracts/ACCEPTED.toml`, outside
+  the contract directory so that recording an acceptance does not change the
+  digest. Each entry has the digest, the commit where it was accepted (for
+  navigation only), the date and who accepted it. `buf breaking` runs against
+  the latest accepted entry's commit.
 - **Within v1, only additive changes:**
   - new fields, new enum values, new event kinds and new optional calls;
   - receivers ignore unknown fields; an unknown enum value is treated as the
@@ -246,99 +281,230 @@ The contract lives in `docs/contracts/voice-host-v1/`:
 - **Anything else is `voice-host-v2`:** new directory, new proto package,
   new `CONTRACT` value. A runtime release can speak v1 and v2 side by side
   during a migration; the dispatch metadata's `contract` says which.
+- **Interoperation within v1:** every accepted v1 digest interoperates with
+  every other, by the additive rule. The worker sends its `CONTRACT_DIGEST`
+  in the `Voice-Host-Contract-Digest` header for the host's telemetry; it is
+  never a reason to refuse within v1.
 - **The worker refuses** a dispatch whose `contract` it does not speak: it
   leaves the room without redeeming and counts
   `dispatch.rejected{reason=contract}`.
 - **Moving a host's pin** is a change agreed by the runtime lead and that
   host's lead, recorded in the host's own decision record, with a passing
-  host-side conformance run at the new commit.
+  host-side conformance run at the new digest.
 
-### 4.3 Transport and identity
+### 4.3 Transport, identity and the pass
 
-- **Unary calls:** Connect over HTTPS, protobuf binary encoding, `POST` only.
-  The host serves them on a **service-caller listener** that is not a public
-  route.
+- **Unary calls:** Connect over HTTPS, protobuf binary encoding, `POST` only,
+  on the host's service-caller listener.
 - **Workload identity (mTLS):** the worker presents a client certificate and
-  key read from file paths (`…_TLS_CERT_FILE`, `…_TLS_KEY_FILE`). The files
-  are re-read when they change (checked every 30 s), so the platform (for
-  example SPIFFE/SPIRE or cert-manager) can rotate them without a restart.
-  **The identity grants nothing by itself:** every call except `RedeemClaim`
-  also needs the pass, and `RedeemClaim` needs a valid claim.
+  key read from file paths (`…_TLS_CERT_FILE`, `…_TLS_KEY_FILE`), re-read when
+  they change (checked every 30 s), so the platform (for example SPIFFE/SPIRE
+  or cert-manager) can rotate them. **The identity grants nothing by itself.**
+  All workers of a fleet share one identity, so the identity alone cannot
+  tell one session's worker from another's; the pass and the agent identity
+  check (§4.4) do that.
 - **Host identity:** the worker verifies the host's server certificate
-  against `…_HOST_CA_FILE` and the configured host name. No system trust
-  store for host calls.
-- **The pass** is an opaque bearer string. The worker sends it as
-  `Authorization: Bearer <pass>` and never parses it.
-- **The reply stream** is served from `reply_stream_url`, which `RedeemClaim`
-  returns. The worker accepts it only if it is `https` and its origin equals
-  the configured `…_HOST_STREAM_ORIGIN`; otherwise it ends the session
-  (`HOST_PROTOCOL_ERROR`). The stream request carries the pass; the client
-  certificate is presented if the server asks for it.
+  against `…_HOST_CA_FILE` and the configured host name, on both the
+  service-caller listener and the stream origin. No system trust store for
+  host calls.
+- **The pass is certificate-bound** in the manner of RFC 8705 [S14]: at issue,
+  the host records the SHA-256 thumbprint of the client certificate presented
+  on that call (`cnf.x5t#S256`, or an equivalent record if the pass is
+  opaque). On **every** unary call and on the stream, the host accepts the
+  pass only when the presented client certificate has that thumbprint. A
+  pass copied out of the worker is useless without the worker's private key.
+  - The worker sends the pass as `Authorization: Bearer <pass>` and never
+    parses it.
+  - **Certificate rotation:** when the worker loads a new certificate, it
+    renews the pass of every live session at once, over a connection that
+    presents the new certificate. On `RenewPass` only, the host accepts a
+    current pass presented with a different certificate **if** that
+    certificate carries the same workload identity (SAN URI) the session was
+    redeemed with, and binds the new pass to it. All other calls require the
+    exact bound certificate.
+- **The reply stream** is served from `reply_stream_url`, returned by
+  `RedeemClaim`. The worker accepts it only if it is `https` and its origin
+  equals the configured `…_HOST_STREAM_ORIGIN`; otherwise it ends the session
+  (`HOST_PROTOCOL_ERROR`). The stream origin MUST require the client
+  certificate and check the pass binding like the unary calls do.
 
 ### 4.4 Calls (worker → host)
 
-All requests carry `contract = "voice-host-v1"` in a header
-(`Voice-Host-Contract`) so the host can refuse a contract it does not serve.
+Every request carries the `Voice-Host-Contract: voice-host-v1` header, so a
+host can refuse a contract it does not serve.
 
-| Call | Request | Response | Rules |
-|---|---|---|---|
-| `RedeemClaim` | `claim_code`, `room_name`, `dispatch_id`, `request_id` | `pass`, `pass_expires_at`, `session_id`, `session_deadline`, `participant_identity`, `reply_stream_url`, `host_contract_commit` | Single use. The host checks the claim against the room and dispatch it was minted for, refuses it if older than 60 s or if the room is not live, consumes it atomically, and rate-limits. **Idempotent by `request_id`:** a retry with the same `request_id` from the same workload identity within the claim's lifetime returns the same session, so a lost response does not lose the session. |
-| `RenewPass` | `session_id`, `request_id` | `pass`, `pass_expires_at` | Needs the current pass. The host renews only while its session is live **and** it has confirmed the room is live. `pass_expires_at` never exceeds `session_deadline`. Idempotent by `request_id`. |
-| `PostUtterance` | `session_id`, `utterance_id` (UUIDv7), `text`, `speech_started_at`, `speech_ended_at`, `playback` (§4.5), `stt` (§4.6) | empty | Idempotent by `utterance_id`: a retry is a no-op. The text is verbatim (§4.6). |
-| `ReportPlayback` | `session_id`, `report_id` (UUIDv7), `playback` | empty | Sent whenever an item completes or is cut off, so the host knows what was heard even when the person says nothing. Idempotent by `report_id`. |
-| `EndSession` | `session_id`, `reason` (`EndReason`) | empty | Best effort. The host MUST also end sessions on its own (§4.8). Idempotent. |
+**`RedeemClaim`**
 
-`EndReason`: `PARTICIPANT_LEFT`, `IDLE`, `DEADLINE`, `HOST_ENDED`,
-`PASS_LOST`, `STREAM_LOST`, `HOST_UNAVAILABLE`, `HOST_PROTOCOL_ERROR`,
-`STT_FAILED`, `TTS_FAILED`, `WORKER_DRAINING`, `WORKER_ERROR`.
+- Request: `claim_code`, `room_name`, `dispatch_id`, `agent_identity` (the
+  worker's own participant identity in the room), `request_id` (UUIDv7),
+  `person_away_seconds`.
+- Response: `pass`, `pass_ttl_seconds`, `session_id`, `session_ttl_seconds`,
+  `participant_identity` (the person's), `reply_stream_url`, and for
+  information only `pass_expires_at` and `session_deadline`.
+- Rules:
+  - single use; the host checks the claim against the room and dispatch it
+    was minted for, and refuses it if older than 60 s;
+  - the room must be **live: it exists and has not ended.** The person need
+    not have joined yet; the worker may redeem before the client connects;
+  - the host confirms through LiveKit's room API that a participant with
+    `agent_identity` is in that room and is an agent participant. A claim
+    presented by a worker that is not in the room is refused, even with a
+    valid code;
+  - the claim is consumed atomically and redemption is rate-limited per
+    caller and globally;
+  - **idempotent by `request_id`:** a retry with the same `request_id`, the
+    same claim and the same workload identity within the claim's lifetime
+    returns the **same `session_id` and a freshly minted pass, which revokes
+    the earlier pass.** The host stores only a keyed hash of `request_id`
+    mapped to the session, for the claim's lifetime, and never stores passes
+    at rest;
+  - `person_away_seconds` tells the host how long the worker will wait for
+    the person to come back (§5.3), so the host's own timers agree with the
+    worker's.
+
+**`RenewPass`**
+
+- Request: `session_id`, `request_id`. Response: `pass`, `pass_ttl_seconds`,
+  `pass_expires_at` (information).
+- Rules: needs the current pass, bound per §4.3. The host renews only while
+  the session is live, the room is live, **and** the agent identity from
+  `RedeemClaim` is still in the room (checked through the room API). The new
+  pass's lifetime never exceeds the session's remaining time. The old pass
+  stays valid until its own expiry, so in-flight calls do not fail.
+  Idempotent by `request_id`.
+
+**`PostUtterance`**
+
+- Request: `session_id`, `utterance_id` (UUIDv7), `seq`, `text`,
+  `speech_started_at`, `speech_ended_at`, `playback` (a `PlaybackSnapshot`,
+  §4.5), `stt` (§4.6), `last_event_id` (the id of the last stream event the
+  worker had processed when the person's speech started).
+- Response: empty.
+- Rules: idempotent by `utterance_id`; the text is verbatim (§4.6).
+
+**`ReportPlayback`**
+
+- Request: `session_id`, `report_id` (UUIDv7), `seq`, `event` (one
+  `PlaybackEvent`, §4.5). Response: empty.
+- Rules: sent for every playback event, as it happens. Idempotent by
+  `report_id`.
+
+**`EndSession`**
+
+- Request: `session_id`, `reason` (`EndReason`). Response: empty.
+- Rules: sent before the worker leaves the room on every path after a pass
+  is held. Best effort: the host MUST also end sessions on its own (§4.8).
+  Idempotent.
+
+**`seq`:** one counter per session, starting at 1, shared by
+`PostUtterance` and `ReportPlayback`, strictly increasing in the order the
+worker observed the facts. Retries reuse the original `seq`. The host orders
+facts by `seq`, never by arrival, because calls can overtake each other on
+retry.
+
+**Relative lifetimes are authoritative.** `pass_ttl_seconds`,
+`session_ttl_seconds` and a prompt's `ttl_ms` are measured by the worker from
+the moment it receives them, on its monotonic clock, so clock skew between
+host and worker cannot stretch or shrink them. The absolute times sent beside
+them are for logs and debugging only.
+
+**`EndReason`** (content-free; the host may pass it on to its client, for
+example to show "voice is restarting", "voice is unavailable" or "voice
+ended"):
+
+| Value | Set by | Meaning |
+|---|---|---|
+| `PARTICIPANT_LEFT` | worker | the person left and did not return in time |
+| `IDLE` | worker | nobody spoke for the idle period |
+| `DEADLINE` | worker or host | the session's lifetime ran out |
+| `HOST_ENDED` | worker | the host ended it (stream `session.end`, a refusal, or the room was deleted) |
+| `PASS_LOST` | worker | the pass could not be renewed |
+| `STREAM_LOST` | worker | the reply stream could not be kept or resumed |
+| `HOST_UNAVAILABLE` | worker | host calls failed repeatedly |
+| `HOST_PROTOCOL_ERROR` | worker | the host broke the contract |
+| `STT_FAILED`, `TTS_FAILED` | worker | an engine failed |
+| `MEDIA_LOST` | worker | the worker lost its LiveKit connection and could not resume |
+| `WORKER_DRAINING` | worker | the worker is shutting down (deploy) |
+| `WORKER_ERROR` | worker | an internal error |
+| `WORKER_LOST` | host | the agent participant left the room before any `EndSession` |
 
 **Times** are `google.protobuf.Timestamp` in UTC, truncated to microseconds.
 **Ids** the worker creates are UUIDv7. **Ids** the host creates
 (`session_id`, `reply_id`, item ids) are opaque strings of at most 128 bytes
-from `[A-Za-z0-9._~-]`; anything else is a protocol error.
+from `[A-Za-z0-9._~-]`; anything else is a protocol error. Item ids are
+unique within a session.
 
 ### 4.5 Playback facts: facts, not decisions
 
 The host may ask the person to confirm something, for example by reading back
 an action and asking for a phrase. Deciding whether an answer confirms
 anything is entirely the host's. The worker's job is to say precisely what
-was played and when the person began to speak.
+was played and when the person began to speak, and nothing else.
+
+There are two shapes, each with one meaning:
 
 ```proto
-message PlaybackFacts {
-  // The last item (segment or prompt) whose audio was played out in full.
-  string last_completed_item_id = 1;
-  // The item that was playing and was stopped, if any, since the last report.
-  CutOff cut_off = 2;
-  // Items that were queued and never started.
-  repeated string dropped_item_ids = 3;
-  google.protobuf.Timestamp observed_at = 4;
+// On PostUtterance: the state at the moment the person's speech started.
+message PlaybackSnapshot {
+  google.protobuf.Timestamp observed_at = 1;      // = speech_started_at
+  string playing_item_id = 2;                     // item playing at that moment, or empty
+  uint32 playing_played_ms = 3;                   // how much of it had played
+  string last_completed_item_id = 4;              // last item played out in full, or empty
+  google.protobuf.Timestamp last_completed_at = 5;
 }
-message CutOff {
-  string item_id = 1;
-  CutOffCause cause = 2;   // BARGE_IN, SUPERSEDED, EXPIRED, PARTICIPANT_AWAY, SESSION_END
-  google.protobuf.Timestamp at = 3;
-  uint32 played_ms = 4;    // audio played before the cut
+
+// On ReportPlayback: one thing that happened.
+message PlaybackEvent {
+  google.protobuf.Timestamp at = 1;
+  oneof kind {
+    ItemCompleted completed = 2;   // item_id, duration_ms
+    ItemCutOff cut_off = 3;        // item_id, cause, played_ms
+    ItemsDropped dropped = 4;      // item_ids, cause
+  }
+}
+
+enum StopCause {
+  STOP_CAUSE_UNSPECIFIED = 0;
+  STOP_CAUSE_BARGE_IN = 1;          // the person spoke over it
+  STOP_CAUSE_SUPERSEDED = 2;        // a newer reply.start
+  STOP_CAUSE_EXPIRED = 3;           // a prompt not started within its ttl
+  STOP_CAUSE_PERSON_AWAY = 4;       // the person disconnected
+  STOP_CAUSE_SESSION_END = 5;       // the session is ending
 }
 ```
 
-- **On `PostUtterance`, the facts are a snapshot taken when the person's
-  speech started** (the VAD's speech-start event), not when the turn ended.
-  So if the person starts talking before a read-back has finished, the
-  read-back shows as `cut_off{cause=BARGE_IN}` and is not
-  `last_completed_item_id`.
+- **The snapshot is taken when the VAD reports speech start,** not when the
+  turn ends. If the person starts talking while a read-back is still
+  playing, the snapshot names it in `playing_item_id`, even when the speech
+  is shorter than the barge-in minimum and nothing was cut. If the speech
+  then also cut it, a separate `ReportPlayback(cut_off{BARGE_IN})` with a
+  lower `seq` than the utterance says so.
 - **"Completed" means played out to the room:** every audio frame of the item
-  was handed to the published track and the playout finished (LiveKit's
-  `SpeechHandle` playout wait returned without interruption). The worker
-  cannot know what the client's speaker produced; the contract says so.
+  was handed to the published track and LiveKit's playout for it finished
+  without interruption.
+- **Timing caveats the host must allow for.** The worker's timestamps are
+  taken at the worker:
+  - completion is recorded when playout at the worker finishes, **before**
+    the audio crosses the network and the client's jitter buffer, so the
+    person hears the end later (typically 50–300 ms);
+  - speech start is recorded when the worker's VAD recognises speech in audio
+    that has already crossed the network, so the person began earlier
+    (typically 100–400 ms).
+  So a host that wants "the answer came after the read-back finished" MUST
+  apply a margin: for example, treat the answer as overlapping when
+  `speech_started_at - last_completed_at` is below the margin. The contract
+  recommends at least 500 ms; task M8 measures the real skew and the
+  recommendation is updated from it.
 - **Truthfulness is a conformance rule** (`VH-PLAY-*`): the worker never
-  reports completion for an item that was cut off, dropped or never started,
-  and never reports an item twice as completed. The `PlaybackLedger` is
+  reports completion for an item that was cut off, dropped or never started;
+  every item it accepted ends in exactly one of completed, cut off or
+  dropped, and is reported exactly once. The `PlaybackLedger` is
   property-tested for it (§8.2).
 - **A host's confirmation rule**, as an illustration only: accept a
-  confirmation when `last_completed_item_id` is the read-back prompt's id,
-  `cut_off` is empty, and the utterance text matches the host's own phrase
-  rule. The runtime never sees or implements such a rule.
+  confirmation when the snapshot's `last_completed_item_id` is the read-back
+  prompt, `playing_item_id` is empty, the margin holds, and the text matches
+  the host's own phrase rule. The runtime never sees or implements such a
+  rule.
 - **The requirement "an answer counts only after the read-back finished"
   is met by these facts**, not by the worker holding utterances back. The
   worker posts every utterance as soon as it has the text; it never delays,
@@ -355,40 +521,70 @@ message CutOff {
 - **Acoustic signals, not meaning:** `stt` carries the engine's own
   `no_speech_prob` and `avg_logprob` (from `verbose_json`) and the language
   it detected. The worker does not act on them; the host may (for example,
-  by refusing a confirmation with low confidence). Whisper can produce text
-  from noise, and only the host may decide what that text is worth.
+  by refusing a confirmation in a noisy car). Whisper can produce text from
+  noise, and only the host may decide what that text is worth.
 - **Limits:** at most 5,000 characters; at most 60 s of audio per turn (the
   worker forces the end of a turn at 60 s).
 
 ### 4.7 Reply stream (host → worker)
 
-`GET reply_stream_url` with `Accept: text/event-stream`, the pass, and
-`Last-Event-ID` on reconnect. Each event has `id:` (strictly increasing
-within the session), `event:` (the kind) and one `data:` line holding the
+`GET reply_stream_url` with `Accept: text/event-stream`, the pass, the client
+certificate, and `Last-Event-ID` on every connection after the first. Each
+event has `id:`, `event:` (the kind) and one `data:` line holding the
 proto-JSON `ReplyEvent`.
+
+**Ids and replay:**
+
+- Ids are decimal `uint64`, strictly increasing within the session.
+- The **first** connection, without `Last-Event-ID`, receives every event
+  since the session started.
+- A connection with `Last-Event-ID: n` receives **every** event with an id
+  greater than `n`, in order, then live events. If the host cannot deliver
+  all of them, it answers `410 Gone` and sends nothing. **Never a partial
+  replay.**
+- The host keeps every event until the first connection, and then at least
+  60 s of events.
+- Duplicates (an id at or below the last processed) are dropped by the
+  worker.
+
+**The stream lives no longer than its pass.** The host MUST close the stream
+when the pass it was opened with expires or is revoked. The worker, after
+every successful renewal, opens a new stream with the new pass and
+`Last-Event-ID`, and closes the old one once the new one is open
+(make-before-break); duplicates are dropped by id. A stream closed for an
+expired or revoked pass is reconnected only with a newer pass.
+
+**Events:**
 
 | Kind | Payload | What the worker does |
 |---|---|---|
-| `reply.start` | `reply_id`, `in_response_to` (utterance id or empty) | Cuts off the current item (`SUPERSEDED`) and drops queued items of earlier replies. A new reply always supersedes. |
-| `reply.segment` | `reply_id`, `item_id`, `text` | Queues the text for speech in order; synthesis starts at once. The text is the host's spoken form, final and speakable. |
-| `reply.end` | `reply_id` | Nothing beyond marking the reply complete. |
-| `prompt` | `item_id`, `text`, `awaits_answer`, `expires_at` | Speaks it after the current item, ahead of queued segments. If it has not **started** by `expires_at`, it is dropped and reported as dropped. `awaits_answer` is passed into playback facts only; the worker does not act on it otherwise. |
-| `session.end` | `reason`, optional `farewell_text` | Finishes the current item, speaks the farewell if given, then leaves with `HOST_ENDED`. |
-| `ping` | none | Keeps the stream alive. The host sends one at least every 10 s; 20 s of silence means the stream is dead. |
+| `reply.start` | `reply_id`, `in_response_to` (utterance id or empty) | Makes `reply_id` the **current reply**. Cuts off the playing item (`SUPERSEDED`), whether a segment or a prompt, and drops every queued item (`SUPERSEDED`). |
+| `reply.segment` | `reply_id`, `item_id`, `text` | If `reply_id` is the current reply and that reply is open, queues the text for speech in order; synthesis starts at once. If `reply_id` is an earlier reply, the segment is dropped and reported (`SUPERSEDED`). If the current reply was closed by a barge-in, the segment is dropped and reported (`BARGE_IN`). A `reply_id` never started is a protocol error. |
+| `reply.end` | `reply_id` | Marks the reply complete. |
+| `prompt` | `item_id`, `text`, `awaits_answer`, `ttl_ms`, `expires_at` (information) | Prompts belong to no reply. A prompt is played after the item now playing and ahead of queued segments; several prompts keep their order. If it has not **started** within `ttl_ms` of receipt, it is dropped and reported (`EXPIRED`). `awaits_answer` changes nothing in the worker. |
+| `session.end` | `reason`, optional `farewell` (`item_id`, `text`) | Lets the item now playing finish, drops the queue (`SESSION_END`), speaks the farewell if given, sends `EndSession(HOST_ENDED)` and leaves. |
+| `ping` | none | Keeps the stream alive. The host sends one at least every 10 s; 20 s without any event means the stream is dead. |
+
+**Barge-in closes the current reply:** the playing item is cut off
+(`BARGE_IN`), every queued item is dropped (`BARGE_IN`), and later segments of
+the same reply are dropped (`BARGE_IN`) until the next `reply.start`. A
+prompt that arrives after a barge-in is new host intent and is played. The
+host can tell what the worker had received when the person spoke from
+`PostUtterance.last_event_id`.
+
+**Host guidance (informative):** after a prompt with `awaits_answer`, a host
+normally sends nothing further until an utterance arrives or the prompt's
+time runs out.
 
 - **The worker never rewrites host text.** It applies `nfc-ws-v1` and
   nothing else. If a segment is unsuitable for speech, that is the host's to
   fix.
-- **Replay:** on reconnect with `Last-Event-ID`, the host replays every event
-  after that id that is less than 60 s old. If it cannot (the id is older or
-  unknown), it answers `410 Gone` and the worker ends with `STREAM_LOST`.
-  Duplicates (an id at or below the last processed) are dropped.
 - **Limits:** `text` at most 2,000 characters; an event at most 16 KiB; at
   most 64 items queued. A violation ends the session with
-  `HOST_PROTOCOL_ERROR`, because it means the host is broken, and speaking
-  half of a broken stream is worse than stopping.
+  `HOST_PROTOCOL_ERROR`: the host is broken, and speaking half of a broken
+  stream is worse than stopping.
 
-### 4.8 What the host must do (host-side rules)
+### 4.8 What the host must do
 
 The contract states these as MUSTs; the host-side conformance cases test the
 observable ones.
@@ -396,24 +592,36 @@ observable ones.
 - **Claim:** at least 128 bits of randomness; stored only as a keyed hash;
   bound to session, room and dispatch; single use; consumed atomically;
   expires within 60 s; rate-limited per caller and globally; refusals carry
-  no reason (§4.9).
-- **Pass:** lifetime at most 300 s; renewed only while the session is live
-  and the room is confirmed live through LiveKit's room API; never beyond
-  `session_deadline`; revoked at session end; authorises only this session's
-  calls and stream.
+  no reason (§4.9); redeemable only by an agent participant that is in the
+  room (§4.4).
+- **Pass:** lifetime at most 300 s; bound to the client certificate (§4.3);
+  renewed only while the session is live, the room is live, and the agent is
+  in the room; never beyond the session's end; revoked at session end;
+  authorises only this session's calls and stream; never stored at rest.
+- **Stream:** serves only this session's person; requires the client
+  certificate; closes when its pass expires or is revoked; pings at least
+  every 10 s; replays per §4.7.
 - **Session end on its own:** from its own deadline, a reconcile timer, and
-  LiveKit webhooks. **Webhooks may only shorten a session, never extend
-  one.** Each webhook is verified the way LiveKit's `WebhookReceiver` does:
-  the `Authorization` header is an HS256 JWT signed with the API secret, its
-  issuer is the API key, and its `sha256` claim must equal the base64
-  SHA-256 of the raw, unparsed body [S5][S6]. On top of that the host checks
-  `iat` freshness and drops duplicate event ids.
-- **Reconnects of the person** (for example a network handover): the host
-  mints a fresh client token with the **same** participant identity, so
-  LiveKit replaces the old connection; the worker waits for the identity to
-  return (§5.3). Only the host decides who may reconnect.
-- **Stream:** serves only this session's person; pings at least every 10 s;
-  keeps 60 s of replay.
+  LiveKit webhooks.
+  - **Webhooks may only shorten a session, never extend one.** Each webhook
+    is verified the way LiveKit's `WebhookReceiver` does: the
+    `Authorization` header is an HS256 JWT signed with the API secret whose
+    issuer is the API key, and its `sha256` claim must equal the base64
+    SHA-256 of the raw, unparsed body [S5][S6]. On top of that the host
+    checks `iat` freshness and drops duplicate event ids.
+  - **When the agent participant leaves the room before any `EndSession`**
+    (the participant-left webhook for `agent_identity`, or the room API),
+    the host ends the session with `WORKER_LOST`.
+- **The person's reconnects:**
+  - the client's LiveKit token needs to be valid only long enough to join;
+    LiveKit refreshes a connected participant's token itself;
+  - short network drops are resumed by the client SDK's own reconnect, which
+    the worker sees as at most a brief `PERSON_AWAY`;
+  - the client asks the host to rejoin only after its SDK's own reconnect
+    has failed; the host then mints a fresh client token with the **same**
+    participant identity, so LiveKit replaces the old connection, and the
+    worker resumes if the person is back within `person_away_seconds`;
+  - only the host decides who may rejoin.
 - **Never** asks the worker to send content anywhere but the host.
 
 ### 4.9 Errors
@@ -424,14 +632,18 @@ keys off the code.
 
 | Situation | Code | Detail | Worker does |
 |---|---|---|---|
-| Claim refused for any reason (used, expired, wrong binding, room not live) | `PERMISSION_DENIED` | none, deliberately: the refusal must not say which check failed | leave the room; no retry |
-| Pass expired or revoked | `UNAUTHENTICATED` | none | stop; `PASS_LOST` |
+| Claim refused for any reason (used, expired, wrong binding, room not live, agent not in room) | `PERMISSION_DENIED` | none, deliberately: the refusal must not say which check failed | leave the room; no retry |
+| Pass expired, revoked, or presented with the wrong certificate | `UNAUTHENTICATED` | none | stop; `PASS_LOST` |
 | Session no longer live | `FAILED_PRECONDITION` | `SESSION_ENDED` | stop; `HOST_ENDED` |
 | Contract not served | `FAILED_PRECONDITION` | `CONTRACT_UNSUPPORTED` | stop; `HOST_PROTOCOL_ERROR` |
-| Request invalid | `INVALID_ARGUMENT` | none | no retry; bug, counted |
-| Rate limited | `RESOURCE_EXHAUSTED` | none; `Retry-After` header honoured within the call's budget | retry within budget |
+| Request invalid | `INVALID_ARGUMENT` | none | no retry; a bug, counted |
+| Rate limited | `RESOURCE_EXHAUSTED` | none; `Retry-After` honoured within the call's budget | retry within budget |
 | Host overloaded or down | `UNAVAILABLE`, `DEADLINE_EXCEEDED`, connect errors | none | retry within budget |
 | Anything else | as sent | ignored | no retry; counted |
+
+On the stream: `401` (pass) → renew, then reconnect once; a second `401` →
+`PASS_LOST`. `410` → `STREAM_LOST`. Other `4xx` → `HOST_PROTOCOL_ERROR`.
+`5xx` and network errors → reconnect within the stream's budget.
 
 ### 4.10 Dispatch metadata
 
@@ -443,8 +655,9 @@ Proto-JSON of `DispatchMetadata`, at most 4 KiB:
 
 The worker validates shape and size before anything else, never logs it,
 and keeps the claim code in a `Secret` (§9.2) until it is redeemed, then
-drops it. LiveKit server may record dispatch metadata in its own state; the
-claim's 60 s single-use lifetime is what makes that acceptable.
+drops it. LiveKit server may keep dispatch metadata in its own state; the
+claim's 60 s single-use lifetime and its binding to the agent in the room are
+what make that acceptable.
 
 ### 4.11 Conformance
 
@@ -453,38 +666,54 @@ claim's 60 s single-use lifetime is what makes that acceptable.
   expected observable results.
 - **Runtime side:** this repository runs every `runtime` and `both` case
   against **`FakeHost`** on every change (`mise run test`).
-- **Host side:** **`FakeRuntime`** plays the worker's part over the wire
-  against a real host: it redeems a claim the host's test hook mints, renews,
-  posts, reports, reads the stream, and checks the host's answers (single
-  use, binding, pass lifetime ≤ 300 s, renewal stops after end, replay and
-  `410`, refusal opacity, stream scoped to the session). Hosts run it in
-  their own CI from the conformance image (§9.5, §12), at their pinned commit.
-- **Host test hook:** host-side conformance needs the host to mint a claim
-  and to end a session on request. The contract defines this as a separate,
-  test-only service `VoiceHostTestService` that a host enables only in its
-  test environment. It is never part of a production listener, and a
-  host-side case checks that the production listener refuses it.
+- **Host side:** **`FakeRuntime`** plays the worker's part against a real
+  host. It registers with the host's LiveKit server as an agent worker under
+  a test `agent_name`, so the host's real dispatch path, the agent-in-room
+  check and the participant-left webhook are all exercised. It then redeems,
+  renews, posts, reports, reads the stream, rotates its certificate, leaves
+  without `EndSession`, and checks the host's answers. Hosts run it in their
+  own CI from the conformance image (§9.6, §12), with a LiveKit dev server,
+  at their pinned digest; the runner refuses to run cases whose digest
+  differs from the `--contract-digest` it is given.
+- **`VoiceHostTestService`** (test-only) lets host-side conformance mint a
+  claim and dispatch, read a session's state and end a session. A host
+  enables it only in its test environment; a host-side case checks that the
+  production listener refuses it.
 
-Representative cases (the full list is task C1's):
+Representative cases (the full list is task C7's):
 
 | Id | Side | Checks |
 |---|---|---|
 | `claim.single_use` | both | a second redemption with a new `request_id` is refused |
-| `claim.idempotent_retry` | both | the same `request_id` returns the same session |
-| `claim.opaque_refusal` | host | expired, reused and wrong-room refusals are byte-identical |
-| `pass.max_lifetime` | host | `pass_expires_at - now ≤ 300 s` |
+| `claim.idempotent_retry` | both | the same `request_id` returns the same session and a new pass; the earlier pass is refused afterwards |
+| `claim.agent_not_in_room` | host | a valid claim from a worker not in the room is refused |
+| `claim.opaque_refusal` | host | expired, reused, wrong-room and not-in-room refusals are byte-identical |
+| `pass.max_lifetime` | host | `pass_ttl_seconds ≤ 300` |
+| `pass.cert_bound` | host | the pass with another certificate of the same identity is refused on every call except `RenewPass` |
+| `pass.rebind_on_rotation` | both | after rotation, `RenewPass` with the new certificate succeeds and binds the new pass to it |
 | `pass.renew_after_end` | host | renewal after end is refused |
+| `pass.renew_agent_gone` | host | renewal after the agent left the room is refused |
 | `utterance.idempotent` | both | a repeated `utterance_id` is a no-op |
 | `utterance.verbatim` | runtime | the posted text is the STT text under `nfc-ws-v1`, byte for byte |
-| `playback.barge_in` | runtime | speech started mid-prompt → `cut_off{BARGE_IN}`, prompt not completed |
-| `playback.complete_then_answer` | runtime | prompt played out, then speech → `last_completed_item_id = prompt` |
-| `playback.never_false_completion` | runtime | generated sequences; completion only for fully played items |
-| `stream.replay` | both | reconnect with `Last-Event-ID` gets every later event once |
+| `seq.monotonic` | runtime | `seq` rises across `PostUtterance` and `ReportPlayback`; retries reuse it |
+| `playback.snapshot_while_playing` | runtime | speech shorter than the barge-in minimum during a prompt → `playing_item_id = prompt`, no cut |
+| `playback.barge_in` | runtime | speech over a prompt → `cut_off{BARGE_IN}` with a lower `seq` than the utterance |
+| `playback.complete_then_answer` | runtime | prompt played out, then speech → `last_completed_item_id = prompt`, `playing_item_id` empty |
+| `playback.exactly_once` | runtime | generated sequences: each item ends in exactly one terminal state, reported once; never a false completion |
+| `reply.late_segment_superseded` | runtime | a segment of an earlier reply is dropped (`SUPERSEDED`) |
+| `reply.late_segment_after_barge_in` | runtime | a segment of the current reply after a barge-in is dropped (`BARGE_IN`) |
+| `prompt.ordering` | runtime | a prompt plays after the current item and before queued segments |
+| `prompt.expired` | runtime | a prompt not started within `ttl_ms` is dropped (`EXPIRED`) |
+| `stream.first_connection_full` | both | the first connection gets every event since session start |
+| `stream.replay_complete` | both | reconnect with `Last-Event-ID` gets every later event once |
 | `stream.gone` | both | `410` ends the session with `STREAM_LOST` |
-| `stream.supersede` | runtime | `reply.start` cuts off the current item with `SUPERSEDED` |
-| `prompt.expired` | runtime | a prompt not started by `expires_at` is reported dropped |
+| `stream.closed_on_revoke` | host | the stream closes when its pass expires or is revoked |
+| `stream.reconnect_after_renewal` | both | after renewal the worker reconnects with the new pass and loses no event |
+| `stream.requires_cert` | host | the stream refuses a connection without the bound certificate |
 | `limits.oversize_event` | runtime | a 17 KiB event ends the session with `HOST_PROTOCOL_ERROR` |
-| `end.best_effort` | runtime | `EndSession` sent with the right reason on every path |
+| `end.always_before_leaving` | runtime | `EndSession` precedes leaving the room on every path, with the right reason |
+| `end.worker_lost` | both | an agent that leaves without `EndSession` → the host ends the session with `WORKER_LOST` |
+| `end.farewell` | runtime | `session.end` with a farewell speaks it, reports it with its `item_id`, then ends |
 | `test_service.not_on_production` | host | the production listener refuses `VoiceHostTestService` |
 
 ## 5. Architecture
@@ -492,17 +721,19 @@ Representative cases (the full list is task C1's):
 ### 5.1 Principles
 
 - **Functional core, imperative shell.** The session's decisions about its
-  own lifecycle (state, timers, what to send when) live in a pure state
-  machine that takes events and returns effects. It does no I/O, reads no
-  clock and is tested exhaustively.
+  own lifecycle and its speech queue live in pure code that takes events and
+  returns effects. It does no I/O, reads no clock and is tested
+  exhaustively.
 - **Ports and adapters.** Every external thing is behind a `Protocol` in a
   `ports.py`: LiveKit media, the host, STT, TTS, the clock, telemetry. Every
   adapter has a fake, and every port has a conformance suite that both the
-  fake and the real adapter pass (CONVENTIONS.md, "Ports and conformance
-  suites").
+  fake and the real adapter pass (CONVENTIONS.md, "Testing").
 - **Dependencies point inward,** enforced by import-linter:
   `domain` ← `session`, `playback` ← adapters ← `worker`. The core never
   imports `livekit`, `httpx` or `connectrpc`.
+- **One owner per policy.** Retries live in our adapters only; LiveKit's own
+  STT and TTS retries are switched off (§7.2), so there is exactly one retry
+  policy to read and test.
 - **Content and secrets are typed.** Utterance text and host text travel as
   `Content`, credentials as `Secret`. Both render as a fixed placeholder in
   every rendering Python has (§9.2), and are revealed only at the adapter
@@ -515,34 +746,35 @@ src/voice_runtime/
   __init__.py            # __version__ only
   __main__.py            # python -m voice_runtime → cli.main
   cli.py                 # `voice-runtime start | check-config | version`
-  domain/                # pure types; no I/O, no third-party imports but stdlib
+  domain/                # pure types; no I/O, nothing imported but stdlib
     content.py           # Content, Secret (redacting wrappers)
     ids.py               # UtteranceId (UUIDv7), host id validation
     clock.py             # Clock protocol, SystemClock, FakeClock
-    enums.py             # EndReason, CutOffCause, SessionState, FixedPrompt
-    playback.py          # PlaybackFacts, CutOff (domain mirror of the proto)
+    enums.py             # EndReason, StopCause, SessionState, FixedPrompt
+    playback.py          # PlaybackSnapshot, PlaybackEvent (domain mirrors)
     errors.py            # the exception hierarchy (§5.7)
   config/
     settings.py          # Settings (pydantic-settings), validation
     files.py             # SecretFile: file-backed secret with reload
   contract/
-    __init__.py          # CONTRACT, CONTRACT_COMMIT (generated)
+    __init__.py          # CONTRACT, CONTRACT_DIGEST (generated)
     gen/                 # buf output, committed, never edited
     codec.py             # proto ⇄ domain, size and id checks, DispatchMetadata
   session/
     machine.py           # SessionMachine: pure; event → (state, [Effect])
-    effects.py           # Effect types: CallHost, Speak, CutOff, StartTimer, Leave…
-    runner.py            # SessionRunner: drives the machine, owns tasks and timers
+    speech_queue.py      # SpeechQueue: pure; current reply, prompts, drops
+    effects.py           # Effect types: CallHost, Speak, Stop, StartTimer, Leave…
+    runner.py            # SessionRunner: drives machine and queue, owns tasks
   playback/
-    ledger.py            # PlaybackLedger: queued/started/completed/cut/dropped
+    ledger.py            # PlaybackLedger: queued/started/completed/cut/dropped, seq
   host/
     ports.py             # HostPort, ReplyStreamPort
     connect_client.py    # Connect adapter (mTLS, pass header, retries)
     sse.py               # SSE parser (pure, property-tested)
-    stream.py            # ReplyStream adapter: reconnect, Last-Event-ID, liveness
+    stream.py            # ReplyStream: reconnect, Last-Event-ID, make-before-break
     retry.py             # RetryPolicy, budgets, full-jitter backoff
   speech/
-    ports.py             # SpeechToText, TextToSpeech
+    ports.py             # SpeechToText, TextToSpeech (the engine seam, §5.8)
     openai_stt.py        # multipart POST /v1/audio/transcriptions (verbose_json)
     openai_tts.py        # POST /v1/audio/speech, streamed PCM
     audio.py             # WAV encoding, resampling, frame sizing
@@ -551,11 +783,13 @@ src/voice_runtime/
     assets/              # pre-rendered WAVs + SHA256SUMS (built by `mise run prompts`)
   media/
     ports.py             # MediaPort: events in (speech start/end, turn audio,
-                         #   participant away/back), say(item) → PlayoutHandle
+                         #   person away/back, room lost), say(item) → PlayoutHandle
     livekit_session.py   # AgentSession wiring (§5.6)
-    livekit_speech.py    # adapts speech.ports to livekit's STT/TTS interfaces
+    livekit_speech.py    # adapts speech.ports to LiveKit's STT/TTS interfaces
+    room_filter.py       # subscribes only the named person's microphone (§5.6)
   worker/
-    server.py            # AgentServer: agent_name, load_fnc, drain, prewarm
+    server.py            # AgentServer: agent_name, load_fnc, drain, setup per process
+    process.py           # per-process hardening: excepthooks, logging (§9.3)
     job.py               # per-job entry: validate metadata, build SessionRunner
     health.py            # readiness state and route
   telemetry/
@@ -566,23 +800,28 @@ src/voice_runtime/
 conformance/             # second uv workspace member, never in the runtime image
   src/voice_runtime_conformance/
     fake_host/           # FakeHost: full host side of voice-host-v1 (Connect + SSE)
-    fake_runtime/        # FakeRuntime: worker side, over the wire, for hosts
+    fake_runtime/        # FakeRuntime: worker side, registers as a LiveKit agent
     fake_speech/         # FakeSpeechEngines: OpenAI-compatible STT/TTS fakes
+    suites/              # port conformance suites (run_<port>_suite)
     cases.py             # loads conformance/tests.json, runs cases
-    cli.py               # `voice-host-conformance run --side host --target URL`
+    cli.py               # `voice-host-conformance run --side host --target URL --contract-digest …`
 docs/contracts/voice-host-v1/   # §4.1
 docs/contracts/ACCEPTED.toml
+spikes/s0/               # task S0's scripts and findings (kept for reference)
 tests/
-  unit/  contract/  integration/  e2e/
-  fixtures/audio/        # synthetic WAVs + SHA256SUMS (generated, §8.5)
+  unit/  contract/  integration/  e2e/  guards/
+  fixtures/audio/        # synthetic WAVs + SHA256SUMS (§8.5)
 deploy/
   livekit/livekit.yaml   # reference config: no recording, content-free logging
   engines/               # whisper.cpp and Kokoro reference run configs
   k8s/                   # reference manifests: securityContext, NetworkPolicy, probes
-scripts/                 # free_port.py, dev.py, neutrality_check.py, coverage_floors.py
-versions.lock.toml       # LiveKit server, engines, models: versions and SHA-256
+scripts/                 # contract_digest.py, free_port.py, dev.py,
+                         # neutrality_check.py, coverage_floors.py
+versions.lock.toml       # LiveKit server, engines, models: versions, SHAs, digests
+mise.lock                # tool binaries with checksums
 Containerfile            # runtime image
 Containerfile.conformance
+LICENSE                  # MIT
 ```
 
 The `conformance` package is a separate distribution so that nothing that
@@ -592,59 +831,93 @@ and an image test asserts the package is absent from the runtime image.
 
 ### 5.3 Session state machine
 
-One `SessionMachine` per job. States, in order:
+One `SessionMachine` per job. States:
 
 | State | Entered when | Leaves on | Timeout |
 |---|---|---|---|
 | `VALIDATING` | job accepted | metadata valid → `JOINING`; invalid or unknown contract → `ENDED` (no host call) | — |
-| `JOINING` | metadata valid | room connected → `REDEEMING` | 10 s → `ENDED(WORKER_ERROR)` |
-| `REDEEMING` | room connected | pass received → `AWAITING_PERSON`; refused → `ENDED` (no `EndSession`, there is no pass) | 10 s total from dispatch (§7.2) |
-| `AWAITING_PERSON` | pass held, stream opening | named identity's audio track subscribed and stream open → `LIVE` | 60 s → `ENDED(PARTICIPANT_LEFT)` |
+| `JOINING` | metadata valid | room connected → `REDEEMING`; join fails or LiveKit unreachable → `ENDED` (no host call) | 10 s → `ENDED`, `WORKER_ERROR` counted |
+| `REDEEMING` | room connected | pass received → `AWAITING_PERSON`; refused → leave, `ENDED` | 10 s **from room connected** → leave, `ENDED`; counted `claim.redeem{outcome=timeout}` |
+| `AWAITING_PERSON` | pass held; stream opening | the named identity's microphone track subscribed **and** the stream open → `LIVE` | 60 s → `ENDING(PARTICIPANT_LEFT)`; the stream's own budget (§7.2) → `ENDING(STREAM_LOST)` |
 | `LIVE` | person and stream present | see below | idle 120 s → `ENDING(IDLE)` |
-| `PERSON_AWAY` | named identity disconnected | identity back → `LIVE`; timeout → `ENDING(PARTICIPANT_LEFT)` | 30 s |
-| `ENDING(reason)` | any end condition | current fixed prompt or farewell played, `EndSession` sent → `ENDED` | 5 s cap for the spoken part, 5 s for `EndSession` |
+| `PERSON_AWAY` | the named identity disconnected | identity back (any new connection with that identity) → `LIVE`; timeout → `ENDING(PARTICIPANT_LEFT)` | `person_away_seconds` (default 60, max 120) |
+| `MEDIA_RECONNECTING` | the worker's own LiveKit connection dropped | reconnected → previous state; gave up → `ENDING(MEDIA_LOST)` (no speech possible) | LiveKit SDK's reconnect, capped at 30 s |
+| `ENDING(reason)` | any end condition | spoken part done, `EndSession` sent, room left → `ENDED` | spoken part 5 s, then `EndSession` 5 s |
 | `ENDED` | terminal | — | — |
 
-**Always-on timers while a pass is held** (in `AWAITING_PERSON`, `LIVE`,
-`PERSON_AWAY`):
+States without a pass (`VALIDATING`, `JOINING`, `REDEEMING`) never call
+`EndSession` (there is nothing to authorise it). In them, a refused or timed
+out redemption simply leaves; the host sees the agent leave and ends the
+session itself (`WORKER_LOST`).
 
-- **Pass renewal** at 60 % of the pass's remaining life, ±10 % jitter. A
-  refusal → `ENDING(PASS_LOST)` or `ENDING(HOST_ENDED)`; transient failures
-  retry until 5 s before expiry, then `ENDING(PASS_LOST)`.
-- **Deadline:** `min(session_deadline, start + VOICE_RUNTIME_MAX_SESSION_SECONDS)`
-  → `ENDING(DEADLINE)`. The worker enforces the host's deadline locally as a
-  second line of defence.
+**Events that apply in every state that holds a pass** (`AWAITING_PERSON`,
+`LIVE`, `PERSON_AWAY`, `MEDIA_RECONNECTING`):
+
+- **Pass renewal** at 60 % of the pass's TTL from receipt, ±10 % jitter; also
+  at once after a certificate rotation (§4.3). Success → reconnect the stream
+  with the new pass (§4.7). A refusal (`UNAUTHENTICATED`) →
+  `ENDING(PASS_LOST)`; `SESSION_ENDED` → `ENDING(HOST_ENDED)`; transient
+  failures retry until 5 s before expiry, then `ENDING(PASS_LOST)`.
+- **Deadline:** `min(session_ttl, VOICE_RUNTIME_MAX_SESSION_SECONDS)` from
+  receipt → `ENDING(DEADLINE)`. The worker enforces the host's lifetime
+  locally as a second line of defence.
+- **Stream `session.end`** → `ENDING(HOST_ENDED)` with the farewell.
+- **Room deleted by the host** (LiveKit disconnect reason "room deleted") →
+  `ENDING(HOST_ENDED)`; no spoken part (there is no room), `EndSession` best
+  effort.
 - **Drain:** SIGTERM → after `VOICE_RUNTIME_DRAIN_SECONDS` →
   `ENDING(WORKER_DRAINING)` with the fixed `session_restarting` prompt.
+
+**Drain before a pass is held:** a job in `VALIDATING`, `JOINING` or
+`REDEEMING` when SIGTERM arrives does not redeem; it leaves at once. If a
+`RedeemClaim` is already in flight, the worker waits for it (within its
+budget), and if a pass came back it goes straight to
+`ENDING(WORKER_DRAINING)` with the fixed prompt once the person is present,
+or without it if not.
+
+**`ENDING`:** the item now playing may continue, but at the 5 s cap it is cut
+(`SESSION_END`). The queue is dropped (`SESSION_END`). The farewell (host) or
+fixed prompt (worker) is spoken within the same 5 s cap and reported with its
+item id. Then `EndSession(reason)`, then leave the room. The order is fixed:
+`EndSession` always before leaving, so the host can tell an orderly end from
+`WORKER_LOST`.
 
 **Inside `LIVE`, two independent sub-machines** run in parallel, because the
 person can speak while the worker speaks:
 
-- **Listening:** `QUIET` → (VAD speech start; ledger snapshot taken)
-  `PERSON_SPEAKING` → (turn detector: end of turn, or 60 s cap)
+- **Listening:** `QUIET` → (VAD speech start; snapshot taken; `seq`
+  assigned) `PERSON_SPEAKING` → (turn detector: end of turn, or the 60 s cap)
   `TRANSCRIBING` → (text) `POSTING` → `QUIET`. Empty text → `QUIET`, nothing
-  posted. Turns are processed in order; a second turn that ends while the
-  first is still being posted waits behind it, so the host sees utterances
-  in the order spoken.
-- **Speaking:** `SILENT` ⇄ `PLAYING(item)`. Barge-in (VAD speech lasting
-  ≥ the interruption minimum while `PLAYING`) → stop audio at once, ledger
-  `cut_off(BARGE_IN)`, drop the rest of the current reply's queue, send
-  `ReportPlayback`. `reply.start` → `cut_off(SUPERSEDED)`. Each completed
-  item → ledger `completed`, `ReportPlayback`.
+  posted. Turns are processed in order; a turn that ends while the previous
+  one is still transcribing or posting waits behind it, so the host sees
+  utterances in the order spoken and only one STT request per session is in
+  flight.
+- **Speaking** (driven by the pure `SpeechQueue`, §4.7): `SILENT` ⇄
+  `PLAYING(item)`. Barge-in (VAD speech lasting at least
+  `BARGE_IN_MIN_SPEECH_S` while `PLAYING`) → stop audio at once, cut off the
+  item, close the current reply, drop the queue. `reply.start` → supersede.
+  Each terminal outcome → ledger → `ReportPlayback`.
 
 **Idle** means neither the person nor the worker has spoken for 120 s. Both
 directions reset it.
 
-**Every path to `ENDED` after a pass was obtained sends `EndSession`** with
-its reason, best effort, and every path leaves the room. A test enumerates
-all transitions and asserts both (`test_every_end_path_reports_and_leaves`).
+**Tests:** `test_machine_table` covers every state × every event with the
+next state and effects, and fails when a state or event is added without a
+row. `test_every_end_path_reports_and_leaves` asserts that every path to
+`ENDED` that held a pass sends `EndSession` with its reason before leaving.
 
-### 5.4 The ledger
+### 5.4 Ledger and speech queue
 
-`PlaybackLedger` records, per item: queued, started (time), completed,
-cut off (time, cause, played ms) or dropped. It produces `PlaybackFacts`
-snapshots. It is pure and is the only source of playback facts; the media
-adapter reports raw playout events to it and nothing else writes facts.
+- **`PlaybackLedger`** records, per item: received, queued, started (time),
+  completed, cut off (time, cause, played ms) or dropped (cause). It assigns
+  `seq` values, produces snapshots and events, and enforces exactly one
+  terminal state per item. It is pure and is the only source of playback
+  facts; the media adapter reports raw playout events to it and nothing else
+  writes facts.
+- **`SpeechQueue`** implements §4.7's rules: the current reply and whether it
+  is open, the prompt lane ahead of segments, `ttl_ms` expiry from receipt,
+  supersede and barge-in drops. It is pure and returns `Speak`, `Stop` and
+  ledger effects.
 
 ### 5.5 Fixed prompts
 
@@ -660,9 +933,12 @@ thing that failed:
 | `session_restarting` | drain | "Voice needs to restart. Please start again in a moment." |
 
 They are generic, carry no host name and are not configurable in v1. They
-are rendered by `mise run prompts` with the reference voice, committed with
-`SHA256SUMS`, and verified at start-up (a mismatch fails readiness). They are
-reported in playback facts with reserved item ids `fixed:<name>`.
+are rendered by `mise run prompts` with the reference voice and committed
+with `SHA256SUMS`. Rendering is not bit-reproducible, so `gen-check`
+verifies the committed files against their checksums rather than
+re-rendering them, and start-up verifies them again (a mismatch fails
+readiness). They are reported in playback facts with reserved item ids
+`fixed:<name>:<n>`, where `n` counts uses within the session.
 
 ### 5.6 LiveKit adapter
 
@@ -671,33 +947,59 @@ detector, interruption and playout, with **no LLM**:
 
 - `AgentServer` with `agent_name` from configuration, so dispatch is
   explicit only; an unnamed worker would be dispatched to every room [S2].
-- `AgentSession(stt=…, tts=…, vad=silero, turn_detection=<local v1-mini>,
+- `AgentSession(stt=…, tts=…, vad=silero, turn_detection=<local detector>,
   llm=None)`. The STT and TTS objects are thin adapters over
   `speech.ports`, not LiveKit's OpenAI plugin, which would pull an LLM client
   library into the graph (§9.3).
-- **Turn detector:** the multimodal turn detector, pinned to its **local
-  `v1-mini`** version, which runs on the CPU from audio alone [S3]. The `v1`
-  version calls LiveKit's cloud inference and its `local_fallback` switches
-  models silently; both are anti-goals, so `version="v1-mini"` is set
-  explicitly and a test asserts no network call leaves for inference.
-  Endpointing starts at the detector's documented defaults for the
-  multimodal detector (`min_delay` 0.3 s, `max_delay` 2.5 s) and is tuned on
-  synthetic audio (§13).
+- **LiveKit's connection options** are set explicitly:
+  `APIConnectOptions(max_retry=0, timeout=<the per-attempt limit of §7.2>)`
+  for STT and TTS, so LiveKit never retries behind our policy. A port-suite
+  case (`attempt_count_matches_policy`) counts the requests a fake engine
+  receives for a failing call and asserts it equals §7.2's attempt count.
+- **Turn detector:** LiveKit's multimodal detector in its **local `v1-mini`**
+  form, which runs on the CPU from audio alone [S3]. The cloud `v1` form calls
+  LiveKit's inference service, and its `local_fallback` switches models
+  silently; both are anti-goals, so the local form is selected explicitly,
+  `local_fallback` is irrelevant and off, and a test asserts no network call
+  leaves for inference. Endpointing starts at the documented defaults for
+  the multimodal detector (`min_delay` 0.3 s, `max_delay` 2.5 s) and is tuned
+  on synthetic audio (§13). **Risk:** at `livekit-agents` 1.9.6 the source
+  tree shows `livekit-plugins-turn-detector` (text-based, needs STT text)
+  and `inference/decision_model.py`, and I could not confirm where the local
+  `v1-mini` multimodal detector is exposed. Task S0 settles it before any
+  C-task; if the local audio-only detector is not available at a pinnable
+  release, this section is redesigned (the text-based English model needs
+  transcripts at each pause, which changes the STT design).
 - **The user turn hook:** `Agent.on_user_turn_completed` hands the turn to
   the session runner and raises `StopResponse`, so the framework never tries
-  to generate a reply [S4].
+  to generate a reply [S4]. S0 confirms this works with `llm=None`.
 - **Speaking:** each item is spoken with `session.say(…,
   allow_interruptions=True, add_to_chat_ctx=False)`; its `SpeechHandle`
   gives the playout result the ledger needs. Fixed prompts are passed as
-  audio, not text.
-- **Interruption:** minimum speech duration 0.5 s (LiveKit's default) [S11];
+  audio, not text. S0 confirms the handle reports interruption and full
+  playout truthfully.
+- **Interruption:** `BARGE_IN_MIN_SPEECH_S = 0.5` (LiveKit's default) [S11],
+  a code constant tuned by task M8 on echo-heavy synthetic audio;
   `resume_false_interruption` is **off** in v1: a cut is a cut, which keeps
-  the ledger simple and truthful. Revisited with measurements (§13).
-- **Room I/O:** audio in from the named participant identity only; text
-  input off; **transcription output off** (LiveKit would otherwise publish
-  the person's transcript and the spoken text into the room, which is
-  content leaving through a second channel); `close_on_disconnect` off, so
-  the runner owns the `PERSON_AWAY` grace period.
+  the ledger simple and truthful. Short barge-ins are measured
+  (`voice_runtime.barge_in.speech_duration`, §10.2) so false cuts in cars are
+  visible.
+- **Room I/O, limited to the named person's microphone:**
+  - auto-subscribe off; the worker subscribes only to the track whose
+    participant identity is the `participant_identity` from `RedeemClaim`
+    and whose source is the microphone;
+  - every other participant's tracks, and the named person's non-microphone
+    tracks (screen-share audio, any video), are never subscribed;
+  - no handlers for data messages, text streams or byte streams; no RPC
+    methods registered (LiveKit answers "unsupported");
+  - text input off; **transcription output off** (LiveKit would otherwise
+    publish the person's transcript and the spoken text into the room, which
+    is content leaving through a second channel);
+  - `close_on_disconnect` off, so the runner owns `PERSON_AWAY`.
+  - Test: `test_ignores_everything_but_named_microphone` (a room opened for
+    three in the test: a third participant publishes audio, sends data and
+    calls RPC; the named person publishes screen-share audio; none of it
+    produces an utterance, a subscription or a handler call).
 - **LiveKit Cloud features off:** no cloud inference, no session recording
   or observability upload, and no cloud-only noise cancellation plugin.
   Echo cancellation and noise suppression are the client's (voice-chat
@@ -708,20 +1010,51 @@ detector, interruption and playout, with **no LLM**:
   module a tracer provider, and every span from any library passes through
   the `AllowListSpanProcessor` (§10.3), which drops every attribute not on
   the allow-list.
+- `livekit-agents` itself contains LLM abstractions and cloud-model modules;
+  that cannot be avoided by choice of package. The guards are that we never
+  import or instantiate them (§9.3) and that the live session has no LLM and
+  no tools (`test_agent_has_no_llm_and_no_tools`).
 
 ### 5.7 Errors
 
 - One hierarchy rooted at `VoiceRuntimeError`, with typed subclasses per
   port (`HostRefused`, `HostUnavailable`, `SessionEndedByHost`,
-  `PassLost`, `SpeechEngineError`, `ProtocolViolation`, `ConfigError`).
-- **No exception message ever contains content, a secret, a URL with a
-  query string, a room name or an identity.** Messages are constant strings;
-  structured fields carry enums. A test raises every error type with canary
-  inputs and checks `str`, `repr` and the formatted traceback.
+  `PassLost`, `SpeechEngineError`, `ProtocolViolation`, `MediaLost`,
+  `ConfigError`).
+- **No exception message ever contains content, a secret, a URL with a path
+  or query string, a room name or an identity.** Messages are constant
+  strings; structured fields carry enums. A test raises every error type with
+  canary inputs and checks `str`, `repr` and the formatted traceback.
 - Adapters translate library exceptions (httpx, connectrpc, livekit) into
   this hierarchy at the boundary; `raise … from None` where the cause's
   message could carry content (for example an HTTP error whose body echoes
   the request).
+- Uncaught exceptions never reach a default handler: §9.3's process hooks
+  render them content-free.
+
+### 5.8 The speech engine seam
+
+- **Ports:** `SpeechToText.transcribe(audio, deadline) -> Transcript` and
+  `TextToSpeech.synthesize(text, deadline) -> AsyncIterator[PcmChunk]`, in
+  `speech/ports.py`, each with a conformance suite (including
+  `no_content_in_errors` and `attempt_count_matches_policy`).
+- **v1 adapters:** one per direction, speaking the OpenAI-compatible HTTP
+  protocol (`/v1/audio/transcriptions` with `verbose_json`;
+  `/v1/audio/speech` with streamed PCM). The reference engines are
+  whisper.cpp and Kokoro (§2.2).
+- **One engine per direction per deployment, chosen by configuration**
+  (`…_STT_ADAPTER`, URL, model; `…_TTS_ADAPTER`, URL, model, voice). There is
+  no list of engines, no fallback and no runtime switch; changing engine is a
+  configuration change, a restart and a conformance run.
+- **Engines are invisible to the host.** Nothing in `voice-host-v1` names or
+  depends on an engine, so a different engine never changes the contract.
+- **A vetted hosted provider — pending owner decision Q2.** The seam allows
+  one without contract changes: either through the same OpenAI-compatible
+  adapter, if the provider offers that protocol, or through a new adapter
+  that implements the same port and passes the same suite. What else such a
+  provider would need (data-processing agreement, region, retention off,
+  egress allow-list entry, credentials by file, its own e2e and canary
+  coverage) is listed in §14 Q2 and is not built until the owner decides.
 
 ## 6. Configuration
 
@@ -731,7 +1064,7 @@ detector, interruption and playout, with **no LLM**:
   `VOICE_RUNTIME_`, validated at start-up. `voice-runtime check-config`
   validates without starting. A failure names the variable, never its value.
 - **No configuration file in the repository** sets anything for a real
-  deployment. Defaults are only for values that are safe everywhere.
+  deployment. Defaults exist only for values that are safe everywhere.
 - **Secrets are file paths only** (`…_FILE`). The value is read at start-up
   into a `Secret`, re-read when the file changes, and never accepted
   directly in an environment variable: the settings model has no field that
@@ -740,8 +1073,6 @@ detector, interruption and playout, with **no LLM**:
 - **Every port comes from the environment.** Nothing in the runtime binds a
   fixed default. Development tooling picks free ports and exports them
   (§11.3).
-- **Engines are chosen by configuration:** one URL, model and voice per
-  engine. There is no list of fallbacks, by design.
 - **Engine URLs** must be `https`, unless the host is loopback or the
   setting `…_ENGINE_PLAINTEXT_ALLOWED_HOSTS` lists it (for a sidecar on a
   pod network that a NetworkPolicy closes). Anything else is refused.
@@ -758,22 +1089,23 @@ detector, interruption and playout, with **no LLM**:
 | `VOICE_RUNTIME_HOST_STREAM_ORIGIN` | origin | — | `reply_stream_url` must match |
 | `VOICE_RUNTIME_HOST_CA_FILE` | path | — | verifies the host |
 | `VOICE_RUNTIME_TLS_CERT_FILE` / `_TLS_KEY_FILE` | path | — | workload identity; reloaded |
+| `VOICE_RUNTIME_STT_ADAPTER` | enum | `openai_compatible` | the only v1 value |
 | `VOICE_RUNTIME_STT_URL` / `_STT_MODEL` | URL / str | — | |
 | `VOICE_RUNTIME_STT_API_KEY_FILE` | path | none | optional |
-| `VOICE_RUNTIME_STT_MAX_INFLIGHT` | int | 4 | per worker process |
+| `VOICE_RUNTIME_TTS_ADAPTER` | enum | `openai_compatible` | the only v1 value |
 | `VOICE_RUNTIME_TTS_URL` / `_TTS_MODEL` / `_TTS_VOICE` | URL / str / str | — | |
 | `VOICE_RUNTIME_TTS_API_KEY_FILE` | path | none | |
 | `VOICE_RUNTIME_HEALTH_PORT` | int | — | required; liveness and readiness |
-| `VOICE_RUNTIME_MAX_SESSIONS` | int | 8 | per worker; tuned by the load test |
+| `VOICE_RUNTIME_MAX_SESSIONS` | int | 8 | per worker; R6 sets the default |
 | `VOICE_RUNTIME_MAX_SESSION_SECONDS` | int | 3600 | local hard cap |
 | `VOICE_RUNTIME_IDLE_SECONDS` | int | 120 | |
-| `VOICE_RUNTIME_PERSON_AWAY_SECONDS` | int | 30 | max 60 |
+| `VOICE_RUNTIME_PERSON_AWAY_SECONDS` | int | 60 | max 120; sent to the host in `RedeemClaim` |
 | `VOICE_RUNTIME_DRAIN_SECONDS` | int | 300 | see §7.4 |
 | `VOICE_RUNTIME_LOG_LEVEL` | enum | `INFO` | |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_*` | standard | unset | OTel's own variables; unset means no export |
 
-Turn and endpointing values (§5.6) are code constants in v1, changed by a
-reviewed commit, not by deployment.
+Turn, endpointing and barge-in values (§5.6) are code constants in v1,
+changed by a reviewed commit, not by deployment.
 
 ### 6.3 Ports
 
@@ -792,47 +1124,50 @@ reviewed commit, not by deployment.
 
 - Every external call has a per-attempt timeout and a total budget. No call
   waits without one.
-- Retries only for idempotent calls and only on transient codes (§4.9).
-  Backoff is exponential with full jitter, capped.
+- Retries only for idempotent calls, only on transient codes (§4.9), and only
+  in our adapters. Backoff is exponential with full jitter, capped.
 - Every failure has a defined, visible outcome. None is silent.
 - The process can be killed at any moment without leaving anything behind:
   there is nothing to leave.
 
 ### 7.2 Time limits and retries
 
-| Step | Per attempt | Total budget | Retries | Backoff (base / cap) | On final failure |
+| Step | Per attempt | Total budget | Attempts | Backoff (base / cap) | On final failure |
 |---|---|---|---|---|---|
-| Room join | 10 s | 10 s | 0 | — | leave; `WORKER_ERROR` (no host call possible) |
-| `RedeemClaim` | 3 s | 10 s from dispatch | while budget lasts, transient only, same `request_id` | 200 ms / 2 s | leave the room; no audio; counted |
+| Room join | 10 s | 10 s | 1 | — | leave; no host call |
+| `RedeemClaim` | 3 s | 10 s from room connected | while budget lasts, transient only, same `request_id` | 200 ms / 2 s | leave the room; no audio; counted |
 | `RenewPass` | 2 s | until 5 s before pass expiry | while budget lasts | 250 ms / 5 s | `voice_unavailable`, `PASS_LOST` |
-| `PostUtterance` | 3 s | 10 s | while budget lasts, same `utterance_id` | 200 ms / 2 s | `not_delivered`; 3 in a row → `HOST_UNAVAILABLE` |
-| `ReportPlayback` | 2 s | 5 s | while budget lasts | 200 ms / 1 s | counted only; the next `PostUtterance` carries the facts anyway |
+| `PostUtterance` | 3 s | 10 s | while budget lasts, same `utterance_id` and `seq` | 200 ms / 2 s | `not_delivered`; 3 in a row → `HOST_UNAVAILABLE` |
+| `ReportPlayback` | 2 s | 5 s | while budget lasts, same `report_id` and `seq` | 200 ms / 1 s | counted only |
 | `EndSession` | 2 s | 5 s | while budget lasts | 200 ms / 1 s | counted; the host ends the session itself |
 | Reply stream connect | 3 s | — | — | 250 ms / 5 s between reconnects | 30 s without a live stream → `STREAM_LOST` |
 | Reply stream liveness | — | 20 s without an event or ping | reconnect with `Last-Event-ID` | as above | as above; `410` → `STREAM_LOST` at once |
-| STT, one turn | 5 s including queue wait | 5 s | 1, on connect error only, within budget | none | `not_caught`; 3 in a row → `voice_unavailable`, `STT_FAILED` |
-| TTS, first audio of an item | 2 s | 2 s | 1, on connect error only, within budget | none | `voice_unavailable`, `TTS_FAILED` |
-| TTS, gap between chunks | 2 s | — | 0 | — | as above |
+| STT, one turn | the turn's budget | **5 s + 0.25 × audio seconds, capped at 20 s**, including any engine queue wait | 2: one retry on connect error only, within budget | none | `not_caught`; 3 in a row → `voice_unavailable`, `STT_FAILED` |
+| TTS, first audio of an item | 2 s | 2 s | 2: one retry on connect error only, within budget | none | `voice_unavailable`, `TTS_FAILED` |
+| TTS, gap between chunks | 2 s | — | 1 | — | as above |
 | HTTP connect (all) | 2 s | — | — | — | counts as a transient failure |
-| Ending (spoken part) | — | 5 s | — | — | leave anyway |
+| Ending (spoken part) | — | 5 s, then the playing item is cut (`SESSION_END`) | — | — | leave anyway |
 
-`RESOURCE_EXHAUSTED` with `Retry-After` waits that long if it fits the
-budget, else fails at once.
+- `RESOURCE_EXHAUSTED` with `Retry-After` waits that long if it fits the
+  budget, else fails at once.
+- An engine's `429` or `503` is a failure within the budget, not a reason to
+  wait longer; the engine's own queue absorbs bursts.
+- LiveKit's STT and TTS connection options are `max_retry=0` with the
+  per-attempt timeout above (§5.6).
 
 ### 7.3 Crashes
 
 - LiveKit runs each job in its own process, so one session's crash does not
   touch another [S1].
-- A crashed job's session ends: the host sees the participant leave (webhook)
-  and its own pass and deadline lapse.
+- A crashed job's session ends: the agent participant leaves without
+  `EndSession`, and the host ends the session with `WORKER_LOST` (§4.8).
 - **LiveKit re-dispatches an agent** that disconnects unexpectedly, after
   about 15 s [S1]. The new job carries the same metadata, so its
   `RedeemClaim` is refused (single use) and it leaves without speaking.
   That is the intended outcome: a session never resumes on a new worker
-  without a new claim from the host. The host decides whether to start a
-  new session.
-- The worker process supervisor restarts the server process; Kubernetes
-  restarts the pod on liveness failure.
+  without a new claim from the host.
+- The server process is restarted by its supervisor; Kubernetes restarts the
+  pod on liveness failure.
 
 ### 7.4 Drain
 
@@ -840,13 +1175,15 @@ On SIGTERM:
 
 1. The server stops accepting dispatches (LiveKit drain) and reports itself
    not ready.
-2. Live sessions continue for up to `VOICE_RUNTIME_DRAIN_SECONDS` (300 s),
-   so a short conversation finishes undisturbed.
-3. Then each remaining session finishes its current item, plays
-   `session_restarting`, sends `EndSession(WORKER_DRAINING)` and leaves.
-4. LiveKit's `drain_timeout` is set to `DRAIN_SECONDS + 20`, and the pod's
-   `terminationGracePeriodSeconds` to `DRAIN_SECONDS + 30`, so the worker,
-   not the platform, ends sessions. (LiveKit's own default is one hour [S2],
+2. Jobs without a pass leave at once (§5.3).
+3. Live sessions continue for up to `VOICE_RUNTIME_DRAIN_SECONDS` (300 s), so
+   a short conversation finishes undisturbed.
+4. Then each remaining session goes to `ENDING(WORKER_DRAINING)`: the item now
+   playing may finish within the 5 s cap, `session_restarting` plays,
+   `EndSession` is sent and the worker leaves.
+5. LiveKit's `drain_timeout` is `DRAIN_SECONDS + 20`, and the pod's
+   `terminationGracePeriodSeconds` is `DRAIN_SECONDS + 30`, so the worker, not
+   the platform, ends sessions. (LiveKit's own default is one hour [S2],
    which is longer than any rollout should wait.)
 
 Moving a live session to another worker is not in v1 (§14 Q3).
@@ -855,43 +1192,67 @@ Moving a live session to another worker is not in v1 (§14 Q3).
 
 - **Liveness:** LiveKit's agent server HTTP endpoint `/` on the health port
   (200 when connected to LiveKit, 503 otherwise) [S2].
-- **Readiness:** `/readyz` on the same server. Ready when: connected to
-  LiveKit; the turn detector and VAD weights loaded; the fixed prompts'
-  checksums verified; each engine answered its probe in the last 30 s (a
-  fixed one-second synthetic WAV for STT, the fixed word "ready" for TTS);
-  certificate files readable and unexpired; not draining. Probes carry no
-  person's content.
+- **Readiness:** `/readyz` on the same server, added by task R1. Ready when:
+  connected to LiveKit; the turn detector and VAD weights loaded; the fixed
+  prompts' checksums verified; each engine answered its probe in the last
+  30 s (a fixed one-second synthetic WAV for STT, the fixed word "ready" for
+  TTS); certificate files readable and unexpired; not draining. Probes carry
+  no person's content. If the pinned LiveKit release cannot host an extra
+  route, R1 reports it and the lead decides; a second port is not added by
+  the implementer.
 - **Load reporting:** `load_fnc` returns
   `max(cpu_load, active_sessions / MAX_SESSIONS)`, and **1.0 when not
   ready**, so LiveKit stops dispatching to an unhealthy worker rather than
   sending sessions that would fail. `load_threshold = 0.75`.
 - **Hard cap:** a dispatch that arrives at `MAX_SESSIONS` is rejected at the
   job request, so LiveKit offers it to another worker.
-- **Engine back-pressure:** a per-process semaphore of `STT_MAX_INFLIGHT`;
-  waiting counts against the 5 s STT budget. 429 or 503 from an engine is a
-  failure within that budget, not a reason to wait longer.
+- **Engine back-pressure:** one STT request in flight per session (turns are
+  sequential, §5.3), and LiveKit runs one process per job, so there is no
+  per-process semaphore. Fleet-wide pressure is the engine's: its queue and
+  its `429`, inside the turn's budget.
 - **Reply back-pressure:** at most 64 queued items (§4.7).
-- **Memory:** each job process holds VAD and `v1-mini` (about 310–340 MB per
-  loaded copy [S3]); `MAX_SESSIONS` is set so the pod's memory limit holds
-  `MAX_SESSIONS + idle processes` copies with 20 % headroom. The load test
-  (task R6) sets the default.
+- **Memory:** each job process holds VAD and the turn detector (about
+  310–340 MB per loaded copy of `v1-mini` [S3]); `MAX_SESSIONS` is set so the
+  pod's memory limit holds `MAX_SESSIONS + idle processes` copies with 20 %
+  headroom. R6 sets the default.
 
-### 7.6 Latency budget (p50 / p95)
+### 7.6 Latency
 
-| Stage | p50 | p95 |
-|---|---|---|
-| End-of-turn detection after speech stops | 0.40 s | 0.70 s |
-| STT for a turn of up to 8 s (turbo; GPU or Apple Silicon) | 0.25 s | 0.45 s |
-| `PostUtterance` round trip | 0.03 s | 0.10 s |
-| Host: first `reply.segment` (host's budget, not ours) | 0.30 s | 0.60 s |
-| TTS first audio | 0.15 s | 0.25 s |
-| Playout start | 0.05 s | 0.10 s |
-| **Total** | **1.18 s** | **2.20 s** → tuned to ≤ 2.0 s |
+**What is measured.** `voice_runtime.turn.response_latency` runs, at the
+worker, from the timestamp of the last voiced audio frame the worker received
+before the end of the turn (the VAD's speech-end) to the moment the first
+audio frame of the reply's first item is handed to the published track. It
+excludes the person's uplink and the client's playback path, which the worker
+cannot see.
 
-The p95 sum is over budget on paper; the sum of p95s overstates a real p95,
-and the load test measures the real distribution. If it fails, endpointing
-(the largest term) is tuned first, then STT model size. The metric
-`voice_runtime.turn.response_latency` measures exactly this span.
+**Reference hardware for the budget:** both engines on an NVIDIA GPU
+(L4-class), the worker on a 4-vCPU compute-optimised node, all in one region
+with LiveKit. Apple Silicon (dev) and CPU-only engines (CI) are not held to
+it.
+
+| Stage | p50 | p95 | Measured by worker? |
+|---|---|---|---|
+| End-of-turn detection after speech stops | 0.40 s | 0.70 s | yes |
+| STT queue wait at the engine | 0.02 s | 0.20 s | yes (inside STT time) |
+| STT for a turn of up to 8 s | 0.25 s | 0.45 s | yes |
+| `PostUtterance` round trip | 0.03 s | 0.10 s | yes |
+| Host: first `reply.segment` (the host's budget) | 0.30 s | 0.60 s | yes |
+| TTS first audio | 0.15 s | 0.25 s | yes |
+| Playout start at the worker | 0.05 s | 0.10 s | yes |
+| **Worker-measured total** | **1.20 s** | — | |
+| Uplink: client → LiveKit → worker | 0.05 s | 0.15 s | no |
+| Downlink: worker → LiveKit → client, plus the client's jitter buffer | 0.10 s | 0.30 s | no |
+| **Person-perceived total (estimate)** | **1.35 s** | — | |
+
+- p95s are not additive; the paper sum overstates the real p95. The table is
+  a budget for each stage, not a prediction of the total.
+- **The objective comes from R6, not from this table.** R6 runs the
+  reference hardware at the target concurrency and records the worker
+  metric's p50 and p95 and a client-side measurement from a scripted
+  participant. Those numbers become the committed objective (or the target
+  is renegotiated); until then 1.2 s / 2.0 s at the worker is provisional.
+- If the objective is missed, endpointing (the largest term) is tuned first,
+  then STT model size.
 
 ## 8. Testing
 
@@ -899,13 +1260,13 @@ and the load test measures the real distribution. If it fails, endpointing
 
 | Layer | What | Fakes | Runs | Budget |
 |---|---|---|---|---|
-| Unit | domain types; `SessionMachine` (every state × event, every timer); `PlaybackLedger`; SSE parser; retry policy; codec limits and id checks; config; telemetry allow-lists; redaction | everything | `mise run test`, every change | < 60 s |
+| Unit | domain types; `SessionMachine` (every state × event, every timer); `SpeechQueue`; `PlaybackLedger`; SSE parser; retry policy; codec limits and id checks; config; telemetry allow-lists; redaction | everything | `mise run test`, every change | < 60 s |
 | Port suites | each port's conformance suite against its fake **and** its real adapter (real adapters against fake HTTP servers here) | HTTP fakes | `mise run test` | in the above |
 | Contract | the worker's host client and stream against `FakeHost` over real HTTP + mTLS on loopback: every `runtime` and `both` case | `FakeHost`, fake speech | `mise run test` | < 2 min |
-| Integration | the full worker with a real `livekit-server --dev`, real whisper.cpp (`base.en`) and Kokoro, `FakeHost`, and a scripted test participant publishing synthetic audio | `FakeHost` | `mise run test-all`; CI on every PR | < 10 min |
-| End to end | one scripted conversation (§8.4) plus the canary across every sink | `FakeHost` | `mise run e2e`; CI on every PR and release | < 10 min |
-| Host-side conformance | `FakeRuntime` against `FakeHost` here (proves the runner); against a real host in the host's CI | — | `mise run conformance` | < 2 min |
-| Load | N concurrent synthetic sessions against one worker; latency, memory, the session cap | `FakeHost` with a fixed reply delay | manual and before each release | — |
+| Integration | the full worker with a real `livekit-server --dev` (from `mise`), `FakeHost`, fake speech engines, and a scripted test participant publishing synthetic audio; then the same with real whisper.cpp (`base.en`) and Kokoro on CPU | `FakeHost` | `mise run test-all`; CI on every PR from task S6b | < 10 min |
+| End to end | one scripted conversation (§8.4) plus the canary across every sink, on CPU engines; functional assertions only, generous timeouts, no latency assertions | `FakeHost` | `mise run e2e`; CI on every PR and release | < 15 min |
+| Host-side conformance | `FakeRuntime` against `FakeHost` here (proves the runner); against a real host in the host's CI | — | `mise run conformance` | < 3 min |
+| Load | concurrent synthetic sessions on the reference hardware; latency, memory, the session cap | `FakeHost` with a fixed reply delay | R6, and before each release | — |
 
 ### 8.2 Rules
 
@@ -913,84 +1274,95 @@ and the load test measures the real distribution. If it fails, endpointing
   contract tests use `FakeClock`, whose `advance()` resolves sleepers in
   deadline order. No unit test sleeps on wall time; `pytest-timeout` fails a
   test that hangs.
-- **Property tests (Hypothesis)** for the ledger (random sequences of
-  queue, start, complete, barge-in, supersede, expiry, away: completion is
-  never reported for a cut, dropped or unstarted item; every item ends in
-  exactly one terminal state), the SSE parser (round trip, arbitrary
+- **Property tests (Hypothesis)** for the ledger and speech queue (random
+  sequences of receive, start, complete, barge-in, reply.start, late
+  segments, prompt expiry, away and end: completion is never reported for a
+  cut, dropped or unstarted item; every item ends in exactly one terminal
+  state; `seq` strictly rises), the SSE parser (round trip, arbitrary
   chunking), and `nfc-ws-v1` (idempotent; changes only whitespace and form).
-- **The state machine is tested exhaustively:** a table of every state ×
-  every event, asserting the next state and the effects, with a test that
-  fails if a state or event is added without a row.
+- **The state machine is tested exhaustively** (§5.3).
 - **Test audio is synthetic,** generated by the reference Kokoro voice from
   fixed sentences, committed with checksums, never a real person's voice.
 - **Integration tests skip at run time** when their services are not
   configured, with the reason printed; **in CI,
   `VOICE_RUNTIME_REQUIRE_INTEGRATION=1` turns every such skip into a
-  failure**, so a misconfigured runner cannot pass by skipping. No marker or
-  flag hides a test from `test-all`.
+  failure**, so a misconfigured runner cannot pass by skipping.
 - **Each new test must fail when its feature is removed.** Task plans list
   the mutation to apply for each security- or truth-relevant test (for
-  example: report completion on cut-off → `playback.never_false_completion`
-  fails).
+  example: report completion on cut-off → `playback.exactly_once` fails).
 - **Coverage floors** (branch coverage, generated code excluded), enforced
   in `mise run test` by `scripts/coverage_floors.py`:
-  - 100 % for `domain/`, `session/machine.py`, `playback/`, `host/sse.py`,
-    `contract/codec.py`, `telemetry/allowlist.py`;
+  - 100 % for `domain/`, `session/machine.py`, `session/speech_queue.py`,
+    `playback/`, `host/sse.py`, `contract/codec.py`,
+    `telemetry/allowlist.py`;
   - 90 % for the package overall.
 
 ### 8.3 Named guard tests
 
-| Test | Guards |
-|---|---|
-| `test_no_llm_or_tool_dependencies` | lockfile and import graph contain no deny-listed package (§9.3) |
-| `test_agent_has_no_llm_and_no_tools` | the live `AgentSession` has `llm is None` and the agent's tool list is empty |
-| `test_no_cloud_inference` | with networking to everything but the test's own services blocked, a full session succeeds (turn detector is local) |
-| `test_no_secret_in_any_rendering` | `Secret` and every type holding one (§9.2) |
-| `test_no_content_in_any_rendering` | `Content` and every type holding it |
-| `test_errors_carry_no_content` | every exception type with canary inputs |
-| `test_metric_labels_on_allow_list` | every exported metric attribute key and value |
-| `test_span_attributes_on_allow_list` | every exported span attribute, including LiveKit's |
-| `test_log_fields_on_allow_list` | every emitted log record, including third-party |
-| `test_every_end_path_reports_and_leaves` | §5.3 |
-| `test_transcription_output_disabled` | no text stream is published into the room |
-| `test_settings_secrets_are_files` | §6.1 |
-| `test_runtime_image_has_no_conformance_package` | §5.2 |
-| `test_neutrality` | §9.3 |
+| Test | Guards | Lands in |
+|---|---|---|
+| `test_no_llm_or_tool_dependencies` | lockfile and import graph contain no deny-listed package (§9.3) | S1 |
+| `test_neutrality` (via `scripts/neutrality_check.py`) | §9.3 | S1 |
+| `test_agent_has_no_llm_and_no_tools` | the live `AgentSession` has `llm is None` and no tools | S6a |
+| `test_no_cloud_inference` | with networking to everything but the test's own services blocked, a full session succeeds | M4a |
+| `test_no_secret_in_any_rendering` / `test_no_content_in_any_rendering` | `Secret`, `Content` and every type holding one (§9.2) | S3 |
+| `test_errors_carry_no_content` | every exception type with canary inputs | S3, extended per task |
+| `test_uncaught_exceptions_carry_no_content` | an exception with canary content raised in the main thread, a thread and an asyncio task of a job process prints none of it | R5 |
+| `test_core_dumps_disabled` | `RLIMIT_CORE` is 0 in a job process | R5 |
+| `test_metric_labels_on_allow_list` | every exported metric attribute key and value | R3 |
+| `test_span_attributes_on_allow_list` | every exported span attribute, including LiveKit's | R4 |
+| `test_log_fields_on_allow_list` | every emitted log record, including third-party | R5 |
+| `test_every_end_path_reports_and_leaves` | §5.3 | C2 |
+| `test_transcription_output_disabled` | no text stream is published into the room | M4a |
+| `test_ignores_everything_but_named_microphone` | §5.6 | M4a |
+| `test_settings_secrets_are_files` | §6.1 | S4 |
+| `test_runtime_image_has_no_conformance_package` and `…_no_espeak` | §5.2, §9.4 | X2 |
 
 ### 8.4 End-to-end scenario
 
-One scripted session with LiveKit dev server, the reference engines,
+One scripted session with LiveKit dev server, the reference engines on CPU,
 `FakeHost` (scripted replies) and a test participant publishing synthetic
 speech:
 
 1. The person says "what's on today"; the host's fake replies with two
-   segments; both are played; the facts show both completed.
+   segments; both are played; both are reported completed.
 2. The host sends a prompt that awaits an answer; the person answers after it
-   finishes; `PostUtterance` carries `last_completed_item_id = prompt`.
-3. The host sends a prompt; the person speaks over it; the utterance carries
-   `cut_off{BARGE_IN}` for the prompt.
-4. A new `reply.start` arrives during a segment; the facts show `SUPERSEDED`.
-5. The stream is cut; the worker reconnects with `Last-Event-ID` and plays
-   the replayed segment exactly once.
-6. The host sends `session.end` with a farewell; the worker speaks it, sends
-   `EndSession(HOST_ENDED)` and leaves.
-7. **Canary:** step 1's sentence contains a unique random canary phrase. After
-   the run, every sink is searched for it and for the pass, the claim, the
-   room name and the participant identity: the worker's stdout and stderr,
-   the OTel export (in-memory exporter and a file exporter), LiveKit
-   server's log, whisper.cpp's and Kokoro's logs. Each value is searched in
-   plain text, lower case, JSON-escaped, URL-encoded, base64 (standard and
-   URL) and hex. Any hit fails the build. The canary values are rendered so
-   that whisper transcribes them reliably (common words in a random order,
-   plus a random number) and the test first asserts the canary did reach
-   `FakeHost`, so a canary that was never transcribed cannot pass.
+   finishes; `PostUtterance` carries `last_completed_item_id = prompt` and an
+   empty `playing_item_id`.
+3. The host sends a prompt; the person speaks over it; a
+   `ReportPlayback(cut_off{BARGE_IN})` precedes the utterance by `seq`, and
+   the utterance's snapshot names the prompt as playing.
+4. A late segment of the barged-in reply arrives; it is dropped (`BARGE_IN`).
+5. A new `reply.start` arrives during a segment; the segment is cut
+   (`SUPERSEDED`).
+6. The stream is cut; the worker reconnects with `Last-Event-ID` and plays the
+   replayed segment exactly once. A pass renewal happens during the run and
+   the stream is reconnected with the new pass without losing an event.
+7. The host sends `session.end` with a farewell; the worker speaks it,
+   reports it by its `item_id`, sends `EndSession(HOST_ENDED)` and then
+   leaves.
+8. **Canary:** step 1's sentence contains a canary phrase made of common
+   words in a random order plus a random number, so Whisper transcribes it
+   reliably. **The test first asserts the canary reached `FakeHost` as
+   posted text**; a canary that was never transcribed fails the test rather
+   than passing it. Then every sink is searched for the canary and for the
+   pass, the claim, the room name and the participant identity: the worker's
+   stdout and stderr (all job processes), the OTel export (in-memory exporter
+   and a file exporter), LiveKit server's log, whisper.cpp's and Kokoro's
+   logs, and the worker's tmpfs. Each value is searched in plain text, lower
+   case, JSON-escaped, URL-encoded, base64 (standard and URL) and hex. Any
+   hit fails the build.
 
 ### 8.5 Fixtures
 
 `mise run fixtures` regenerates `tests/fixtures/audio/` from
 `tests/fixtures/audio/sentences.toml` with the pinned Kokoro voice and writes
-`SHA256SUMS`. Fixtures change only with that command; `gen-check` fails on
-drift.
+`SHA256SUMS`. TTS output is not bit-reproducible, so fixtures change only
+with that command, and `gen-check` verifies the committed audio against
+`SHA256SUMS` rather than regenerating it. Task M8 adds echo-heavy variants
+(the worker's own voice mixed into the person's track at set levels and
+delays, plus road-noise recordings with a permissive licence) for barge-in
+measurement.
 
 ## 9. Security
 
@@ -998,10 +1370,10 @@ drift.
 
 | Credential | Held by the worker | Lifetime | Scope |
 |---|---|---|---|
-| mTLS workload certificate | file, reloaded | platform-rotated (hours) | proves "the voice worker"; grants nothing alone |
+| mTLS workload certificate | file, reloaded | platform-rotated (hours) | proves "a voice worker of this fleet"; grants nothing alone |
 | LiveKit API key and secret | file | long-lived, rotated by the operator | a key pair **dedicated to this worker fleet**, so it can be revoked without touching the host's. LiveKit keys are not scopable; this is the worker's broadest credential and the reason it never leaves the process. |
-| Claim code | memory, until redeemed | ≤ 60 s, single use | one session, room and dispatch |
-| Pass | memory | ≤ 300 s, renewed | one session's calls and stream |
+| Claim code | memory, until redeemed | ≤ 60 s, single use | one session, room, dispatch, and an agent in that room |
+| Pass | memory | ≤ 300 s, renewed | one session's calls and stream; bound to the certificate |
 | Engine API keys | file | operator-rotated | one engine |
 
 Nothing else. No host database or service credential, no long-lived host
@@ -1018,61 +1390,94 @@ token.
   without a custom encoder fails; the logging formatter renders them as the
   placeholder; equality on `Secret` uses `hmac.compare_digest`.
 - `.reveal()` is called only at the boundary that sends the value (the
-  HTTP header, the request body), and import-linter plus a grep test confine
-  `.reveal()` calls to the adapter modules.
-- Unlike some languages, Python's container `repr` calls each element's
-  `repr`, so a dataclass holding a `Secret` is safe by construction. The
-  guard tests still cover every type that holds one, so a future custom
-  `__repr__` cannot bypass it.
+  HTTP header, the request body); a test confines `.reveal()` calls to the
+  adapter modules.
+- Python's container `repr` calls each element's `repr`, so a dataclass
+  holding a `Secret` is safe by construction. The guard tests still cover
+  every type that holds one, so a future custom `__repr__` cannot bypass it.
 - Audio buffers live in memory only. The root filesystem is read-only, and
   the only writable path is a small tmpfs that the worker does not use for
-  audio. Core dumps are disabled (`RLIMIT_CORE = 0` at start).
+  audio; the e2e canary searches it.
 
-### 9.3 What the worker may depend on
+### 9.3 Process hardening and guards
 
+- **Core dumps off:** the main process sets `RLIMIT_CORE` to 0 **before**
+  the agent server starts any job process, so every job process inherits it
+  (`test_core_dumps_disabled`).
+- **Uncaught exceptions:** every process (the server and each job process,
+  in the per-process setup LiveKit runs at process start) installs
+  `sys.excepthook`, `threading.excepthook`, `sys.unraisablehook` and the
+  asyncio loop's exception handler, all rendering through the content-free
+  formatter (exception type and frames, no message, no locals).
+  `faulthandler` stays on: it prints only frames.
 - **Deny-list test** (`test_no_llm_or_tool_dependencies`): fails if
   `uv.lock` contains any of a committed list of LLM clients, agent and tool
   frameworks and LiveKit LLM/realtime plugins (for example `openai`,
   `anthropic`, `google-genai`, `langchain*`, `llama-index*`,
   `livekit-plugins-openai`, `livekit-plugins-anthropic`,
   `livekit-plugins-google`, `mcp`), or if `voice_runtime` imports
-  `livekit.agents.llm` tool APIs (`function_tool`, `llm.LLM` subclasses).
-  The list lives in `tests/guards/deny_packages.toml`; removing an entry is a
-  reviewed change.
-- **Neutrality check** (`mise run lint` → `scripts/neutrality_check.py`):
-  fails if any tracked file contains a term from a deny-list of host product
-  names. The list is **not in the repository** (it would itself name the
-  hosts): CI reads it from the repository variable
+  `livekit.agents.llm`, `livekit.agents.inference` cloud models,
+  `function_tool` or any `llm.LLM` subclass. The list lives in
+  `tests/guards/deny_packages.toml`; removing an entry is a reviewed change.
+- **Neutrality check** (`scripts/neutrality_check.py`, part of `lint` from
+  S1): fails if any tracked file contains a term from a deny-list of host
+  product names. The list is **not in the repository** (it would itself name
+  the hosts): CI reads it from the repository variable
   `NEUTRALITY_DENYLIST`; locally from the file named by
-  `VOICE_RUNTIME_NEUTRALITY_DENYLIST_FILE`. CI fails if the variable is
-  missing.
+  `VOICE_RUNTIME_NEUTRALITY_DENYLIST_FILE`. In CI a missing variable fails
+  the check; locally a missing file prints a warning and the check passes,
+  so the gate on CI is the guard. The repository owner sets the variable
+  before S1 merges.
 
-### 9.4 Supply chain
+### 9.4 Supply chain and licences
 
-- **Lockfile:** `uv.lock` (SHA-256 for every sdist and wheel by default
-  [S13]). `uv lock --check` in the gate; installs use `uv sync --locked`, and
-  the image build exports with hashes and installs with
-  `--require-hashes`. One lockfile; no `requirements.txt` kept beside it.
+- **Python lockfile:** `uv.lock` (SHA-256 for every sdist and wheel by
+  default [S13]). `uv lock --check` in the gate from S1; installs use
+  `uv sync --locked`, and the image build exports with hashes and installs
+  with `--require-hashes`. One lockfile; no `requirements.txt` beside it.
+- **Tool lockfile:** `mise.lock` (enabled by `[settings] lockfile = true`)
+  records the checksum of every tool binary mise fetches, for every platform
+  CI and developers use; it is committed in S1 and checked by `mise install
+  --locked` in CI.
+- **Engines and models:** `versions.lock.toml` pins whisper.cpp by **commit
+  SHA** (tag for reference) and source-archive SHA-256; the Kokoro-FastAPI
+  image by **digest** (CI, production) and by commit SHA for the native dev
+  install, which uses its own `uv.lock`; LiveKit server by version and
+  checksum; every model file by SHA-256. `mise run engines` refuses a
+  mismatch.
 - **Python dev tools** (ruff, mypy, pytest, pip-audit, import-linter,
-  pip-licenses, cyclonedx-bom) are pinned in the `dev` dependency group in
-  `uv.lock`, not installed globally. Toolchain binaries (Python, uv, buf,
-  the protoc plugins, LiveKit server, gitleaks, hadolint, trivy, syft,
-  cosign) are pinned in `mise.toml`.
-- **`mise run audit`** (part of `check`):
-  1. `uv lock --check`;
-  2. `pip-audit` over the hashed export of the locked runtime and
-     conformance dependencies (`--require-hashes --disable-pip`), failing on
-     any known vulnerability without an exception in
-     `audit-exceptions.toml` (each with a reason, owner and expiry date);
-  3. licence allow-list with `pip-licenses --allow-only`: MIT, BSD-2-Clause,
-     BSD-3-Clause, Apache-2.0, ISC, PSF-2.0, MPL-2.0, Unlicense, 0BSD,
-     Zlib. Anything else needs an exception with a reason;
-  4. model and engine licences from `versions.lock.toml` checked against
-     the same list (Whisper MIT, Kokoro-82M Apache-2.0, Silero MIT; the turn
-     detector weights' licence is checked when pinned and must permit use in
-     this worker);
-  5. `gitleaks` over the working tree and history;
-  6. the deny-list test (§9.3).
+  pip-licenses, cyclonedx-bom, zizmor) are pinned in the `dev` group of
+  `uv.lock`.
+- **`mise run audit`** grows by task:
+  - **from S1:** `uv lock --check`; the deny-list test;
+  - **from X1:** `pip-audit` over the hashed export of the locked runtime
+    and conformance dependencies (`--require-hashes --disable-pip`), failing
+    on any known vulnerability without an exception in
+    `audit-exceptions.toml` (reason, owner, expiry date); the licence
+    allow-list (`pip-licenses --allow-only`); model and engine licences from
+    `versions.lock.toml`; `gitleaks` over the tree and history.
+- **Licence policy** (decided):
+  - **Allowed for what we ship** (our images and our lockfile): MIT,
+    BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, PSF-2.0, MPL-2.0, Unlicense,
+    0BSD, Zlib.
+  - **Named exception: the LiveKit Model License** for the turn-detector
+    weights. It permits use, reproduction and distribution of the weights
+    only together with LiveKit Agents, requires its notice to be reproduced,
+    and forbids using the model or its outputs to develop other models
+    (`MODEL_LICENSE` in `livekit/agents`). We use the weights only inside
+    LiveKit Agents, never train anything, and ship the notice in the image
+    at `/licenses/livekit-model-license.txt`. S0 confirms the `v1-mini`
+    weights carry this licence and no other.
+  - **espeak-ng (GPL-3.0) is outside our distribution.** Kokoro's phonemiser
+    uses it. We run Kokoro-FastAPI as a separate, unmodified, digest-pinned
+    third-party image (or, for local development, installed from upstream on
+    the developer's machine), and talk to it over HTTP only. We never link
+    it, never put it in our images and never redistribute it. The licence
+    scan's scope is therefore our images and our lockfile, and engine images
+    are excluded from it explicitly, with that reason recorded in the audit
+    configuration; `test_runtime_image_has_no_espeak` checks our image.
+    Audio the engine produces (fixed prompts, fixtures) is engine output, not
+    a copy of espeak-ng, and is committed under this repository's licence.
 - **Updates:** Renovate opens pull requests with a minimum release age of 14
   days; every update is reviewed and passes the full gate including e2e.
   Nothing updates automatically.
@@ -1089,10 +1494,10 @@ token.
 
 - **Multi-stage.** Builder: the pinned Python slim image (by digest) with uv;
   installs locked dependencies into a venv with `--require-hashes`, copies
-  the source, compiles bytecode, and downloads the VAD and `v1-mini` weights
-  by checksum. Runtime: the same Python slim base by digest, with the venv
-  and weights copied in, `pip`, `setuptools` and the package manager caches
-  removed.
+  the source, compiles bytecode, and downloads the VAD and turn-detector
+  weights by checksum. Runtime: the same Python slim base by digest, with the
+  venv, weights and `/licenses` copied in, and `pip`, `setuptools` and the
+  package manager caches removed.
 - **No network at run time for models:** `HF_HUB_OFFLINE=1`; LiveKit's
   preload uses the baked weights.
 - **Runs as** a fixed non-root UID/GID (10001), no capabilities.
@@ -1104,27 +1509,32 @@ token.
   collector and DNS.
 - **Gates:** `hadolint` on the Containerfiles; `trivy image` fails the build
   on fixable HIGH or CRITICAL findings; the image labels carry
-  `org.opencontainers.image.*` plus `org.laenenai.voice-host.contracts`
-  (the contract commits the image speaks).
-- **The conformance image** is separate, never deployed next to a host in
-  production, and carries `FakeHost`, `FakeRuntime` and the case runner.
+  `org.opencontainers.image.*` plus
+  `org.laenenai.voice-host.contracts = "voice-host-v1@sha256:…"` (every
+  contract digest the image speaks).
 
-### 9.6 Engines and LiveKit (reference deployment)
+### 9.6 The conformance image
+
+Separate from the runtime image, never deployed beside a production host.
+It carries `FakeHost`, `FakeRuntime`, the fake engines, the case runner and
+`tests.json`, and is labelled with the contract digests it tests.
+
+### 9.7 Engines and LiveKit (reference deployment)
 
 - whisper.cpp: `--port` from the environment, `--host` bound to the pod or
-  loopback, `--inference-path /v1/audio/transcriptions`, no `-pr`, no `-pp`;
-  reachable only from worker pods.
+  loopback, `--inference-path /v1/audio/transcriptions`; no `-pr`, no `-pp`,
+  no `--convert`; reachable only from worker pods.
 - Kokoro-FastAPI: `API_LOG_LEVEL=WARNING`, `ENABLE_VOICE_TAGS=false`,
   `API_KEYS` from a file, read-only root with tmpfs; reachable only from
   worker pods.
-- LiveKit server: recording and egress off; log level `info` or higher; every
-  option that puts room names or participant identities into logs or metric
-  labels off at the pinned version, proven by the canary (§8.4); webhooks
-  point only at the host; TURN on 443/TLS for restrictive networks.
-- These files are references that the e2e test runs. Operators are told,
-  in `deploy/README.md`, that changing them voids the canary's proof.
+- LiveKit server: recording and egress off; log level `info` or higher;
+  every option that puts room names or participant identities into logs or
+  metric labels off at the pinned version, proven by the canary (§8.4);
+  webhooks point only at the host; TURN on 443/TLS for restrictive networks.
+- These files are references that the e2e test runs. `deploy/README.md`
+  tells operators that changing them voids the canary's proof.
 
-### 9.7 Untrusted input
+### 9.8 Untrusted input
 
 Dispatch metadata, host responses, stream events and engine responses are all
 untrusted. Each is parsed with size limits before decoding (§4.6, §4.7,
@@ -1159,15 +1569,17 @@ on any violation with a counted, content-free reason.
 | `voice_runtime.sessions.active` | up-down counter | — |
 | `voice_runtime.sessions.ended` | counter | `reason` |
 | `voice_runtime.dispatch.rejected` | counter | `reason` ∈ {capacity, not_ready, bad_metadata, contract} |
+| `voice_runtime.claim.redeem` | counter | `outcome` ∈ {ok, refused, timeout, error} |
 | `voice_runtime.turn.response_latency` | histogram (s) | — |
 | `voice_runtime.reply.first_audio_latency` | histogram (s) | — |
 | `voice_runtime.stt.duration` | histogram (s) | `outcome` |
 | `voice_runtime.tts.first_audio` | histogram (s) | `outcome` |
 | `voice_runtime.host.calls` | counter | `call`, `code` |
 | `voice_runtime.host.call.duration` | histogram (s) | `call` |
-| `voice_runtime.stream.reconnects` | counter | `cause` ∈ {idle, error, closed} |
+| `voice_runtime.stream.reconnects` | counter | `cause` ∈ {idle, error, closed, renewal} |
 | `voice_runtime.utterances` | counter | `outcome` ∈ {posted, empty, stt_failed, not_delivered} |
-| `voice_runtime.playback.cut_offs` | counter | `cause` |
+| `voice_runtime.playback.stops` | counter | `kind` ∈ {cut_off, dropped}, `cause` |
+| `voice_runtime.barge_in.speech_duration` | histogram (s), boundaries 0.5, 0.75, 1, 1.5, 2, 3, 5 | — (barge-ins with under 1 s of speech are the buckets below 1, the false-cut signal) |
 | `voice_runtime.prompts.fixed` | counter | `prompt` |
 | `voice_runtime.events.unknown` | counter | — |
 | `voice_runtime.engine.ready` | gauge | `engine` ∈ {stt, tts} |
@@ -1186,9 +1598,9 @@ Exemplars are off. Resource attributes are limited to `service.name`,
   `exception.stacktrace` are dropped.
 - **`AllowListSpanProcessor`** wraps the exporter's processor, so every
   span from any library, `livekit-agents` included, is filtered before
-  export. LiveKit's `lk.pii.*`, `lk.room_name`, participant identity and
-  GenAI content attributes are therefore never exported, even though the
-  library sets them.
+  export. LiveKit's `lk.pii.*`, room name, participant identity and GenAI
+  content attributes are therefore never exported, even though the library
+  sets them.
 
 ### 10.4 Logs
 
@@ -1204,7 +1616,7 @@ Exemplars are off. Resource attributes are limited to `service.name`,
   name, level and exception type, unless the record's *unformatted* template
   is on a reviewed allow-list of templates known to carry no content.
 - **Tracebacks** are rendered as frames (file, line, function) without the
-  exception message.
+  exception message or locals, in logs and in the process hooks (§9.3).
 - `test_log_fields_on_allow_list` and the canary (§8.4) prove it.
 
 ## 11. Tooling
@@ -1213,8 +1625,8 @@ Exemplars are off. Resource attributes are limited to `service.name`,
 
 - **Python 3.13** (`requires-python = "==3.13.*"`; it is a service, not a
   library). **uv** for environments and the lock. Both pinned in
-  `mise.toml`, the single source of tool versions; CI installs mise and runs
-  the same tasks.
+  `mise.toml`, the single source of tool versions, with checksums in
+  `mise.lock`; CI installs mise and runs the same tasks.
 - **ruff** for formatting and linting (rule set in `CONVENTIONS.md`),
   **mypy `--strict`** over `src/`, `conformance/src/` and `tests/`,
   **pytest** with `pytest-asyncio`, `hypothesis`, `pytest-timeout`,
@@ -1225,28 +1637,33 @@ Exemplars are off. Resource attributes are limited to `service.name`,
 
 ### 11.2 mise tasks
 
-| Task | Does |
-|---|---|
-| `fmt` | format and auto-fix (ruff) |
-| `fmt-check` | fail if formatting would change anything |
-| `lint` | ruff, import-linter, buf lint and breaking, hadolint, zizmor, neutrality check |
-| `typecheck` | mypy `--strict` |
-| `test` | unit, port suites and contract tests: no network, no LiveKit, no engines |
-| `test-all` | `test` plus integration against LiveKit dev server and the engines |
-| `e2e` | the end-to-end scenario and the canary |
-| `conformance` | run `voice-host-v1` cases: runtime side against FakeHost; host side against a target URL |
-| `audit` | lock check, pip-audit, licences, model licences, gitleaks, deny-list |
-| `generate` | buf generate, `CONTRACT_COMMIT`, `tests.json` |
-| `gen-check` | fail when generated code, `CONTRACT_COMMIT`, `tests.json` or fixtures are stale |
-| `check` | the merge gate: `fmt-check lint typecheck test gen-check audit` |
-| `engines` | fetch or build the pinned engines and models into a cache outside the repo, verifying checksums |
-| `prompts` | render the fixed prompts with the reference voice and update checksums |
-| `fixtures` | render the synthetic test audio and update checksums |
-| `dev` | start LiveKit dev server, the engines, FakeHost and the worker on free ports; print them |
-| `image` | build the runtime and conformance images, scan them, write SBOMs |
-| `sbom` | CycloneDX SBOM from `uv.lock` |
+| Task | Does | Lands in |
+|---|---|---|
+| `fmt` | format and auto-fix (ruff) | S1 |
+| `fmt-check` | fail if formatting would change anything | S1 |
+| `lint` | ruff, import-linter, neutrality check; buf lint and breaking from S2; hadolint from X2; zizmor from S1 | S1 |
+| `typecheck` | mypy `--strict` | S1 |
+| `test` | unit, port suites and contract tests: no network, no LiveKit, no engines | S1 |
+| `audit` | lock check and deny-list from S1; pip-audit, licences, gitleaks from X1 | S1 |
+| `generate` | buf generate, `CONTRACT_DIGEST`, `tests.json` | S2 |
+| `gen-check` | fail when generated code, `CONTRACT_DIGEST` or `tests.json` are stale, or committed prompt and fixture audio fail their checksums | S2 |
+| `check` | the merge gate | S1 |
+| `test-all` | `test` plus integration against LiveKit dev server, then the engines | S6b |
+| `conformance` | run `voice-host-v1` cases: runtime side against FakeHost; host side against a target URL | C7 |
+| `engines` | fetch or build the pinned engines and models into a cache outside the repo, verifying checksums | M1 |
+| `prompts` | render the fixed prompts with the reference voice and update checksums | M5 |
+| `fixtures` | render the synthetic test audio and update checksums | M6 |
+| `dev` | start LiveKit dev server, the engines, FakeHost and the worker on free ports; print them | M7 |
+| `e2e` | the end-to-end scenario and the canary | X3 |
+| `image` | build the runtime and conformance images, lint and scan them, write image SBOMs | X2 |
+| `sbom` | CycloneDX SBOM from `uv.lock` | X2 |
 
-`check` is hermetic and fast (target under 10 minutes on a CI runner).
+**`check` lists only tasks that exist, and passes from S1.** In S1 it is
+`fmt-check lint typecheck test audit`; S2 adds `gen-check`. A task joins
+`check` in the same commit that implements it, and never as a placeholder.
+In this design commit, every task fails loudly with "not implemented"; S1
+replaces those it implements.
+
 `test-all` and `e2e` need LiveKit and the engines; CI runs them as separate
 required jobs.
 
@@ -1269,124 +1686,134 @@ the reference machine; whisper.cpp uses Metal there.
 
 ### 11.4 CI (GitHub Actions)
 
-- `check` job: `mise run check` on every pull request and push to `main`.
-- `integration` job: `mise run engines` (cached by `versions.lock.toml`
-  hash), then `mise run test-all` with `VOICE_RUNTIME_REQUIRE_INTEGRATION=1`.
-- `e2e` job: `mise run e2e`.
-- `image` job: `mise run image` with scan; on tags, the release workflow
-  (§12).
+- `check` job, from S1: `mise install --locked`, then `mise run check`, on
+  every pull request and push to `main`.
+- `integration` job, from S6b: `livekit-server` from mise, fake speech
+  engines, then `mise run test-all` with `VOICE_RUNTIME_REQUIRE_INTEGRATION=1`.
+  From M1 it also runs `mise run engines` (cached by the hash of
+  `versions.lock.toml`) and the real-engine integration tests.
+- `e2e` job, from X3: `mise run e2e` on CPU engines; functional assertions
+  with generous timeouts; latency is measured by R6, not asserted here.
+- `image` job, from X2: `mise run image` with scan; on tags, the release
+  workflow (§12).
 - All jobs required by branch protection on `main`; pull requests need one
   approving review; signed commits are required on `main`.
 
 ## 12. Release, versioning and pinning
 
 - **Runtime versions:** SemVer, tags `vX.Y.Z` on `main`. A minor release may
-  add support for a new contract commit; a major release drops a contract
+  add support for a new contract digest; a major release drops a contract
   version.
-- **Contract versions:** by name (`voice-host-v1`) and commit (§4.2). The
-  release notes and the image label list the contract commits the release
-  speaks.
+- **Contract versions:** by name (`voice-host-v1`) and content digest
+  (§4.2). The release notes and the image label list every digest the
+  release speaks.
 - **Artifacts per release:**
   - `ghcr.io/laenenai/voice-runtime:<version>` and its digest;
   - `ghcr.io/laenenai/voice-runtime-conformance:<version>` and its digest;
-  - wheel and sdist on the GitHub release (not on PyPI for v1, §14 Q4);
-  - CycloneDX SBOMs, SLSA provenance, cosign signatures;
-  - `CHANGELOG.md` entry, including any contract change.
+  - CycloneDX SBOMs, SLSA provenance and cosign signatures for both images;
+  - a `CHANGELOG.md` entry, including any contract change.
+  No wheel, sdist or PyPI package: the image is the product, and an
+  unsigned side artifact would be the weakest link (§14 Q4).
 - **The release gate** runs `check`, `test-all`, `e2e`, image build, scan,
   SBOM and signing from the tag; nothing is published from a laptop.
 - **How a host pins, in four steps:**
-  1. Record the contract commit (`CONTRACT_COMMIT`) in its own decision
+  1. Record the contract digest (`CONTRACT_DIGEST`) in its own decision
      record.
-  2. Run the conformance image's `host` cases at that commit in its CI.
+  2. Run the conformance image's `host` cases at that digest in its CI.
   3. Deploy a runtime image **by digest** whose
-     `org.laenenai.voice-host.contracts` label includes a v1 commit;
-     within v1, any accepted commit interoperates.
+     `org.laenenai.voice-host.contracts` label includes an accepted v1
+     digest; within v1, any accepted digest interoperates.
   4. Verify the image's signature and provenance before deploying.
 - **Moving a pin** is an explicit change agreed by both leads, with a
   passing conformance run, never a floating tag.
 
 ## 13. Build plan
 
-Each task is sized for one implementer, ends in one commit, and lists the
-tests to write first. Task plans (written by the lead from this section)
-carry exact tests and mutations.
+Each task is sized for one implementer and ends in one commit. Task plans
+(written by the lead from this section) carry exact tests and mutations.
+**38 tasks** in six phases. "∥" marks tasks that can run in parallel.
 
-### Phase 0: walking skeleton
-
-Goal: a real LiveKit room, a real worker, `FakeHost`, fake speech, audio in
-and audio out, end to end, through the gate in CI.
+### Phase 0: de-risk, then a walking skeleton
 
 | Id | Task | Depends on |
 |---|---|---|
-| S1 | Repository scaffold: `pyproject.toml` (uv workspace: root and `conformance/`), `uv.lock`, ruff, mypy strict, pytest config, `mise.toml` tasks `fmt`, `fmt-check`, `lint` (ruff only), `typecheck`, `test`, `check`; CI `check` job; `LICENSE`; `SECURITY.md` (private vulnerability reporting) | — |
-| S2 | Contract draft: `docs/contracts/voice-host-v1/` protos, README with rules, buf lint; `generate`, `gen-check`; `CONTRACT_COMMIT` | S1 |
-| S3 | `domain/`: `Content`, `Secret`, `Clock`/`FakeClock`, enums, ids; redaction guard tests | S1 |
-| S4 | `config/` and `telemetry/` skeleton: settings, file secrets with reload, JSON log formatter with allow-list | S3 |
-| S5 | `FakeHost` minimal (RedeemClaim, PostUtterance, stream with `reply.segment`) and `FakeSpeechEngines` | S2, S3 |
-| S6 | Skeleton worker: `AgentServer` with `agent_name`, job validation, redeem, `AgentSession` with fake STT/TTS adapters, post every turn, speak every segment; integration test with `livekit-server --dev` and a scripted participant | S4, S5 |
+| S0 | **Spike** (`spikes/s0/`, findings in its README): with the pinned `livekit-agents`, prove (1) `on_user_turn_completed` + `StopResponse` with `llm=None` delivers each turn; (2) a local, audio-only `v1-mini` turn detector loads offline and makes no network call, and its weights' licence; (3) `SpeechHandle` reports full playout and interruption truthfully, including when interrupted in the last 100 ms; (4) transcription output and text input can be switched off, and nothing is published into the room. **If any fails, the design changes before any C-task.** | — |
+| S1 | Scaffold: `pyproject.toml` (uv workspace: root and `conformance/`), `uv.lock`, `mise.lock`, ruff, mypy strict, pytest config; tasks `fmt`, `fmt-check`, `lint` (ruff, import-linter, zizmor, neutrality), `typecheck`, `test`, `audit` (lock check, deny-list), `check`; CI `check` job; `SECURITY.md`; `README.md`. `check` passes. | — |
+| S2 | Contract draft: protos, README with definitions and rules and the digest test vector, buf lint, `scripts/contract_digest.py`; `generate`, `gen-check`; `CONTRACT_DIGEST` | S1 |
+| S3 | `domain/`: `Content`, `Secret`, `Clock`/`FakeClock`, enums, ids, errors; redaction guard tests | S1 |
+| S4 | `config/` and the JSON log formatter with allow-list | S3 |
+| S5 | `FakeHost` minimal (redeem, post, stream with `reply.start`/`reply.segment`) and `FakeSpeechEngines` | S2, S3 |
+| S6a | Skeleton worker: `AgentServer` with `agent_name`, job validation, join, redeem, `AgentSession` with fake STT/TTS adapters, post every turn, speak every segment; unit-tested with fakes | S0, S4, S5 |
+| S6b | Integration test with `livekit-server --dev` and a scripted participant; `test-all`; CI `integration` job | S6a |
 
-Parallel: S2 ∥ S3 after S1; S4 ∥ S5 after their inputs.
+Order: S0 ∥ S1; then S2 ∥ S3; then S4 ∥ S5; then S6a, S6b.
 
 ### Phase 1: the session core
 
 | Id | Task | Depends on |
 |---|---|---|
-| C1 | Conformance cases: `tests.yaml`, generator to `tests.json`, case runner; runtime-side cases wired to `FakeHost` | S5 |
-| C2 | `PlaybackLedger` with property tests | S3 |
-| C3 | `SessionMachine` (pure) with the exhaustive table, all timers | S3, C2 |
-| C4 | `SessionRunner`: drives the machine against ports; replaces S6's direct wiring | C3, S6 |
-| C5 | Host Connect client: mTLS, pass, retries and budgets per §7.2, error mapping per §4.9 | S2, S4 |
-| C6 | SSE parser and `ReplyStream`: reconnect, `Last-Event-ID`, liveness, `410`, limits | S2, S3 |
-| C7 | `FakeHost` complete: renew, report, end, replay, scripted failures, opacity | S5, C1 |
+| C1 | `PlaybackLedger` with `seq`, snapshots and events; property tests | S3 |
+| C2 | `SessionMachine` (pure), every state and timer of §5.3, the exhaustive table | S3, C1 |
+| C3 | `SpeechQueue` (pure): current reply, prompt lane, expiry, supersede, barge-in drops | C1 |
+| C4 | Host Connect client: mTLS, certificate reload and rebinding renewal, pass, retries and budgets per §7.2, error mapping per §4.9 | S2, S4 |
+| C5 | SSE parser and `ReplyStream`: ids, full replay, `410`, liveness, make-before-break reconnect after renewal, limits | S2, S3 |
+| C6 | `FakeHost` complete: renewal, reports, end, replay, pass expiry closing the stream, certificate binding, scripted failures, refusal opacity | S5 |
+| C7 | Conformance cases: `tests.yaml`, generator to `tests.json`, case runner; every `runtime` and `both` case green against `FakeHost` | C4, C5, C6 |
+| C8 | `SessionRunner`: drives machine and queue against the ports; replaces S6a's direct wiring | C2, C3, C4, C5 |
 
-Parallel: C2 ∥ C5 ∥ C6; C3 after C2; C7 ∥ C3.
+Order: C1 ∥ C4 ∥ C5 ∥ C6; C2 ∥ C3 after C1; C7 after C4–C6; C8 after C2–C5.
 
 ### Phase 2: real speech and media behaviour
 
 | Id | Task | Depends on |
 |---|---|---|
-| M1 | `versions.lock.toml`, `mise run engines`: build or fetch whisper.cpp and Kokoro, download models with checksums; reference engine configs | S1 |
-| M2 | OpenAI-compatible STT adapter (`verbose_json`, fixed filename, budgets) + port suite | S3, M1 |
+| M1 | `versions.lock.toml`, `mise run engines`: whisper.cpp from its commit, Kokoro image by digest and native by commit, models by checksum; reference engine configs | S1 |
+| M2 | OpenAI-compatible STT adapter (`verbose_json`, fixed filename, scaled budget, LiveKit `max_retry=0`) + port suite | S3, M1 |
 | M3 | OpenAI-compatible TTS adapter (streamed PCM, first-audio budget) + port suite | S3, M1 |
-| M4 | LiveKit adapter in full: `v1-mini` turn detector, interruption, playout → ledger, transcription output off, person-away handling | C4, M2, M3 |
-| M5 | Fixed prompts: `mise run prompts`, catalogue, checksum check | M3 |
+| M4a | LiveKit media adapter: local turn detector, playout → ledger, room filter (named microphone only), transcription and text I/O off, no cloud inference | C8, M2, M3 |
+| M4b | Interruption and presence: barge-in with the tunable minimum, `PERSON_AWAY`, `MEDIA_RECONNECTING`, room deleted; ending with the 5 s cap | M4a |
+| M5 | Fixed prompts: `mise run prompts`, catalogue, checksum verification in `gen-check` and at start-up | M3 |
 | M6 | `mise run fixtures` and the synthetic audio set | M3 |
-| M7 | `mise run dev` with free ports and the 8080 guard | M1, S5, S6 |
+| M7 | `mise run dev` with free ports and the 8080 guard | M1, S5, S6b |
+| M8 | Barge-in measurement on echo-heavy synthetic audio: false-cut rate against `BARGE_IN_MIN_SPEECH_S`, and the playout/VAD timing skew that sets §4.5's recommended margin; report and constant update | M4b, M6 |
 
-Parallel: M1 first; then M2 ∥ M3; M5 ∥ M6 after M3; M4 after M2, M3, C4.
+Order: M1; then M2 ∥ M3; then M5 ∥ M6 ∥ M7; M4a after M2, M3, C8; M4b; M8.
 
 ### Phase 3: reliability and observability
 
 | Id | Task | Depends on |
 |---|---|---|
-| R1 | Readiness, `load_fnc`, session cap, engine probes | M4 |
-| R2 | Drain on SIGTERM per §7.4 | M4, M5 |
-| R3 | Metrics with the allow-list and its guard test | C4 |
-| R4 | Tracing: provider, `AllowListSpanProcessor`, `traceparent` join; LiveKit span filtering test | C4 |
-| R5 | Third-party log capping and template allow-list | S4 |
-| R6 | Load test harness and the `MAX_SESSIONS` default | R1, M4 |
+| R1 | Readiness, `load_fnc`, session cap, engine probes | M4a |
+| R2 | Drain per §7.4, including drain before a pass is held | M4b, M5 |
+| R3 | Metrics with the allow-list and its guard test | C8 |
+| R4 | Tracing: provider, `AllowListSpanProcessor`, `traceparent` join; LiveKit span filtering test | C8 |
+| R5 | Process hardening: third-party log capping and template allow-list, exception hooks, `RLIMIT_CORE` | S4, S6a |
+| R6 | Load test on the reference hardware; latency objective, memory, `MAX_SESSIONS` default | R1, M4b |
 
-Parallel: R1 ∥ R3 ∥ R4 ∥ R5; R2 after R1; R6 last.
+Order: R1 ∥ R3 ∥ R4 ∥ R5; R2 after R1; R6 last.
 
 ### Phase 4: security, supply chain, end to end
 
 | Id | Task | Depends on |
 |---|---|---|
-| X1 | `mise run audit`: pip-audit, licences, model licences, gitleaks, deny-list test, neutrality check | S1, M1 |
-| X2 | Containerfiles, hardening, `mise run image`, trivy, SBOMs; image tests | M4 |
-| X3 | E2E scenario and canary across all sinks (§8.4), reference LiveKit config | M4, M5, M6, R4, R5 |
-| X4 | `FakeRuntime` and the host-side runner; conformance image; `VoiceHostTestService` | C7, X2 |
-| X5 | CI jobs `integration`, `e2e`, `image`; Renovate config; branch protection documented | X2, X3 |
+| X1 | `audit` completed: pip-audit, licence policy with the named exception and the engine-image exclusion, model licences, gitleaks | S1, M1 |
+| X2 | Containerfiles, hardening, `/licenses`, `mise run image`, trivy, SBOMs; image tests (no conformance package, no espeak) | M4b |
+| X3 | E2E scenario and canary across every sink (§8.4); reference LiveKit config; CI `e2e` job | M4b, M5, M6, R4, R5 |
+| X4 | `FakeRuntime` as a LiveKit agent and the host-side runner; conformance image; `VoiceHostTestService` | C7, X2 |
+| X5 | CI `image` job; Renovate config; branch protection documented | X2, X3 |
 
-Parallel: X1 ∥ X2 ∥ X3; X4 after X2; X5 last.
+Order: X1 ∥ X2 ∥ X3; X4 after X2; X5 last.
 
 ### Phase 5: release and the first pin
 
 | Id | Task | Depends on |
 |---|---|---|
 | L1 | Release workflow: tag → gate → images, provenance, signatures, release notes | X5 |
-| L2 | Contract acceptance: both leads review `voice-host-v1`; record the commit in `ACCEPTED.toml`; enable `buf breaking` against it | C7, X4 |
-| L3 | `v0.1.0`; the first host runs host-side conformance and pins contract commit and image digest | L1, L2 |
+| L2 | Contract acceptance: both leads review `voice-host-v1`; record the digest in `ACCEPTED.toml`; enable `buf breaking` against it | C7, X4, M8 |
+| L3 | `v0.1.0`; the first host runs host-side conformance and pins digest and image | L1, L2 |
+
+Count: 8 (phase 0) + 8 (phase 1) + 9 (phase 2) + 6 (phase 3) + 5 (phase 4)
++ 3 (phase 5) = 38.
 
 ### Left to the builder (within the rules above)
 
@@ -1399,30 +1826,27 @@ Parallel: X1 ∥ X2 ∥ X3; X4 after X2; X5 last.
 
 ## 14. Open questions for the owner
 
-Each has a recommendation; the design proceeds on the recommendation unless
-the owner decides otherwise.
-
-1. **Licence.** *Recommend MIT,* matching the sibling laenenai runtime and
-   the expectation of hosts that adopt it. Apache-2.0 would add a patent
-   grant; the dependencies (LiveKit Apache-2.0, whisper.cpp MIT, Kokoro
-   Apache-2.0) allow either. Hard to change once public.
-2. **Hosted speech providers.** *Recommend: out of scope for v1.* The
-   adapters' wire protocol would work with a provider's OpenAI-compatible
-   endpoint, but the runtime is tested and supported only with self-hosted
-   engines; a host that wants a provider does that as its own reviewed
-   data-processing decision, and we add a provider to CI only then.
-3. **Sessions across worker restarts.** *Recommend: no migration in v1.* On
-   deploy, sessions get 5 minutes to finish, then a spoken notice and a clean
-   end; the host starts a new session. Live migration would need a second
-   claim exchange and a new contract call, and the cost is not worth it until
-   deploys interrupt real users measurably.
-4. **Distribution.** *Recommend: signed images on GHCR and the wheel on the
-   GitHub release only; no PyPI for v1.* It is a service, not a library, and
-   a PyPI package is a public promise of import compatibility we do not need
-   to make.
-5. **STT engine on NVIDIA.** *Recommend whisper.cpp everywhere for v1*
-   (§2.2), with faster-whisper reconsidered only if the load test misses the
-   latency budget.
+1. **Licence.** *Decided by the owner: MIT.*
+2. **Hosted speech providers. Pending owner decision Q2.** The design does
+   not decide it. It keeps the engine a clean seam (§5.8): one engine per
+   direction per deployment, chosen by configuration, never switched
+   silently, invisible to the host contract. If the owner allows a vetted
+   hosted provider, adding one means: an adapter (the existing
+   OpenAI-compatible one, or a new one passing the same port suite); the
+   provider's data-processing agreement, region and no-retention terms
+   recorded in `deploy/`; an egress allow-list entry; its credential by file;
+   and its own integration and canary run (the canary then also proves the
+   worker sent nothing but the audio and text it must). No contract change.
+3. **Sessions across worker restarts.** *Stands as recommended: no migration
+   in v1.* On deploy, sessions get 5 minutes to finish, then a spoken notice
+   and a clean end; the host starts a new session.
+4. **Distribution.** *Stands as recommended: signed images on GHCR, no
+   PyPI.* The wheel is dropped rather than signed and attested separately:
+   it is a service, the image is what runs, and every published artifact
+   must be signed and attested.
+5. **STT engine on NVIDIA.** *Stands as recommended: whisper.cpp in v1*
+   (§2.2), with faster-whisper reconsidered only if R6 misses the latency
+   objective.
 
 ## 15. Sources
 
@@ -1456,11 +1880,60 @@ Checked on 2026-12-19.
 - [S10] LiveKit, *Kokoro TTS*: <https://docs.livekit.io/agents/models/tts/kokoro>.
 - [S11] LiveKit, *Turn handling options*: <https://docs.livekit.io/reference/agents/turn-handling-options/>
   (interruption minimum duration, `resume_false_interruption`).
-- [S12] `livekit/agents` at `livekit-agents@1.9.6`,
+- [S12] `livekit/agents` at `livekit-agents@1.9.6`:
   `livekit-agents/livekit/agents/telemetry/trace_types.py` and `pii.py`
-  (content-bearing `lk.pii.*` span attributes).
+  (content-bearing `lk.pii.*` span attributes); `MODEL_LICENSE` (the LiveKit
+  Model License); the source tree (location of the turn detectors).
 - [S13] uv, *Exporting a lockfile* and *Locking*:
   <https://docs.astral.sh/uv/concepts/projects/export/> (hashes by default).
+- [S14] RFC 8705, *OAuth 2.0 Mutual-TLS Client Authentication and
+  Certificate-Bound Access Tokens*: <https://www.rfc-editor.org/rfc/rfc8705>
+  (`cnf` / `x5t#S256`).
 - whisper.cpp server source at the pinned tag:
   <https://github.com/ggml-org/whisper.cpp/blob/master/examples/server/server.cpp>
-  (port 8080 default, `--inference-path`, `-pr`, `Received request`).
+  (port 8080 default, `--inference-path`, `-pr`, `--convert`,
+  `Received request`).
+
+## Appendix A. Review findings and changes (draft 1 → draft 2)
+
+Independent review:
+
+| # | Finding | Change |
+|---|---|---|
+| 1 | Pin by content hash | §4.2: `CONTRACT_DIGEST` over the directory's files; `ACCEPTED.toml` and the image label carry digests. Draft 1's constant lived outside the directory, so it was not self-referential, but squash merges and rebases rewrite commits; a content digest survives them. |
+| 2 | Stream outlives its pass | §4.7, §4.8: host closes the stream at pass expiry or revocation; make-before-break reconnect after renewal; `stream.closed_on_revoke`, `stream.reconnect_after_renewal`. |
+| 3 | Certificate-bound pass | §4.3 (RFC 8705); rebinding only on `RenewPass`, for the same workload identity, after rotation; `pass.cert_bound`, `pass.rebind_on_rotation`, `stream.requires_cert`. |
+| 4 | Agent identity at redemption | §4.4: `agent_identity`, checked through the room API at redemption and renewal; `claim.agent_not_in_room`, `pass.renew_agent_gone`. |
+| 5 | Track the current reply; prompts | §4.7 event table and barge-in rule; §5.4 `SpeechQueue`; three cases. |
+| 6 | Replay semantics | §4.7: decimal `uint64` ids; full replay or `410`; first connection gets everything. |
+| 7 | Relative TTLs | §4.4: `pass_ttl_seconds`, `session_ttl_seconds`, `ttl_ms`, from receipt; absolute times informational. |
+| 8 | Playback facts | §4.5: `PlaybackSnapshot` (on `PostUtterance`) and `PlaybackEvent` (on `ReportPlayback`), one meaning each; `playing_item_id`, `playing_played_ms`, `last_completed_at`; timing caveats and the host's margin. |
+| 9 | Farewell id; 5 s cap | §4.7 `session.end.farewell.item_id`; §5.3 `ENDING` cuts at 5 s with `SESSION_END`. |
+| 10 | STT concurrency and budget | §7.5: no per-process semaphore; §7.2: 5 s + 0.25 × audio s, cap 20 s. |
+| 11 | LiveKit retries | §5.6, §7.2: `APIConnectOptions(max_retry=0, timeout=…)`; our adapter is the one retry owner; `attempt_count_matches_policy`. I set LiveKit's retries to zero rather than matching them, so there is one policy, not two layered ones. |
+| 12 | State machine gaps | §5.3: `MEDIA_RECONNECTING`, room deleted, stream failure in `AWAITING_PERSON`, drain before a pass, redeem timeout from room connected. |
+| 13 | Latency | §7.6: measurement points, network and jitter rows, reference hardware, objective from R6. |
+| 14 | Tool and engine pinning | §9.4: `mise.lock`; whisper.cpp by commit SHA; Kokoro by digest. |
+| 15 | Licences | §9.4: LiveKit Model License as a named exception; espeak-ng outside our distribution, engine images excluded from the scan scope with the reason. |
+| 16 | Crash-path leaks | §9.3: exception hooks in every process, `RLIMIT_CORE` before job processes; §2.2, §9.7: `--convert` off. |
+| 17 | Ignore all but the named microphone | §5.6 and `test_ignores_everything_but_named_microphone`. |
+| 18 | Gate passes from S1 | §11.2: `check` lists only existing tasks; S1 adds lock check, deny-list and neutrality. |
+| 19 | CI integration in S6; e2e on CPU | §11.4, §8.1, §8.4 (pre-assertion kept). |
+| 20 | Spike S0 | §13 S0. |
+| 21 | Plan order and count | C7 after C4–C6; S6 and M4 split; `gen-check` verifies audio by checksum; 38 tasks. |
+| — | Neutral definitions | Front matter and §4.1: "pass" and "service-caller listener" defined in the contract README. |
+
+Host review:
+
+| # | Change |
+|---|---|
+| B1, B2 | merged with finding 8; `seq` across `PostUtterance` and `ReportPlayback` (§4.4). |
+| B3 | §4.4: same `session_id`, fresh pass, earlier pass revoked; keyed hash of `request_id` only; passes never at rest. |
+| S4 | §4.4: room live = exists and not ended; redeem may precede the person. |
+| S5 | §4.4, §6.2: `person_away_seconds` in `RedeemClaim`, default 60, max 120; rejoin only for full reconnects (§4.8). |
+| S6 | §4.8, §7.3: host ends with `WORKER_LOST`; `end.worker_lost` (both). |
+| S7 | §4.4: `EndReason` is content-free and may be passed to the client. |
+| S11 | §5.6, §10.2: `barge_in.speech_duration`; tunable constant; task M8. |
+| S12 | §4.8: join-only client token, SDK reconnect first, rejoin after it fails. |
+| N9 | §4.7 host guidance. |
+| B10 | §14 Q2 held for the owner. |

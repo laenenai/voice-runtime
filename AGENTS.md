@@ -40,7 +40,13 @@ plan and reviews what you produce before it is accepted.
 - **Do not edit anything under `docs/`** unless the task says to. If the
   design and the plan disagree, the plan wins; report the disagreement.
 - **Never edit generated code** (`src/voice_runtime/contract/gen/`,
-  `conformance/tests.json`). Change the source and run `mise run generate`.
+  `CONTRACT_DIGEST`, `conformance/tests.json`). Change the source and run
+  `mise run generate`. Never regenerate prompt or fixture audio unless the
+  task says so: it is not bit-reproducible, and `gen-check` verifies it by
+  checksum.
+- **The contract is a promise to hosts.** Any change under
+  `docs/contracts/voice-host-v1/` changes `CONTRACT_DIGEST` and needs both
+  leads; make one only when the task says so, and say so in your report.
 - Run every Python command through mise and uv:
   `mise exec -- uv run pytest tests/unit/…`.
 - **No host names.** No host product's name, data model or rule appears in
@@ -53,7 +59,14 @@ plan and reviews what you produce before it is accepted.
   `Secret` (CONVENTIONS.md, "Content and secrets").
 - **No `print`** in `src/`. Log through `logging` with a constant event name.
 - **Every external call has a time limit** from §7.2 of the design, and goes
-  through the `Clock` port for anything time-based.
+  through the `Clock` port for anything time-based. Retries live only in our
+  adapters; LiveKit's own STT and TTS retries stay at zero.
+- **Playback facts are truthful.** Nothing reports an item as completed
+  unless its audio was played out in full; every item ends in exactly one of
+  completed, cut off or dropped, reported once.
+- **The worker listens only to the named person's microphone.** Never
+  subscribe to another track, and never register a data, text-stream or RPC
+  handler.
 - **Ports come from the environment** or a free-port pick. Never hard-code a
   port, and never use 8080.
 
@@ -68,6 +81,9 @@ plan and reviews what you produce before it is accepted.
   start a substitute and never let a test pass by skipping.
 - Do not run `mise run check`, `test-all` or `e2e` yourself unless the task
   says so; the lead runs them once, in the merge gate.
+- `mise run check` must pass on every commit from the first scaffold task on.
+  If your task adds a gate task, add it to `check` in the same commit; never
+  add a placeholder to `check`.
 
 ## Definition of done
 
@@ -91,12 +107,15 @@ and line or the test that shows it:
    test that proves it.
 4. Each new test fails when its feature is removed. Say how you checked
    (which line you broke, which test failed).
-5. No existing test or guardrail was weakened, skipped, reordered or given a
+5. Playback facts stay truthful and every path that held a pass still sends
+   `EndSession` before leaving the room (the machine table and the ledger's
+   property tests pass).
+6. No existing test or guardrail was weakened, skipped, reordered or given a
    wider tolerance, and no coverage floor or allow-list grew without the plan
    saying so. A guardrail is never satisfied by renaming or reshaping what it
    looks for: if one trips, fix the cause, or stop and say what the guardrail
    would need.
-6. Every process, task or connection you start is cancelled and cleaned up
+7. Every process, task or connection you start is cancelled and cleaned up
    (`async with`, `asyncio.TaskGroup`, fixtures with teardown).
 
 Then commit with the message the task gives. **One commit per task. Do not

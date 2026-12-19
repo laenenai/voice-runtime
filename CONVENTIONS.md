@@ -9,8 +9,8 @@ its own. Binding for every change.
 
 - **Python 3.13**, `requires-python = "==3.13.*"`. This is a service, not a
   library; one interpreter version is tested and shipped.
-- **mise** pins every tool binary (`mise.toml`); **uv** manages environments
-  and the lock. Nothing is installed globally. Python dev tools (ruff, mypy,
+- **mise** pins every tool binary (`mise.toml`), with checksums in the
+  committed `mise.lock`; **uv** manages environments and the lock. Nothing is installed globally. Python dev tools (ruff, mypy,
   pytest and plugins, pip-audit, import-linter, pip-licenses, cyclonedx-bom)
   are pinned in the `dev` dependency group, so `uv.lock` holds their hashes.
 - **Generators are pinned exactly** (buf, `protoc-gen-py`,
@@ -20,8 +20,11 @@ its own. Binding for every change.
 - **Task names are fixed** (`mise.toml`): `fmt`, `fmt-check`, `lint`,
   `typecheck`, `test`, `test-all`, `e2e`, `conformance`, `audit`,
   `generate`, `gen-check`, `check`, `engines`, `prompts`, `fixtures`, `dev`,
-  `image`, `sbom`. `check` is the merge gate. A task exists only once the
-  thing it runs exists; until then it fails loudly with "not implemented".
+  `image`, `sbom`. `check` is the merge gate and passes on every commit from
+  the scaffold task on. A task is implemented when the thing it runs exists;
+  until then it fails loudly with "not implemented". **`check` lists only
+  implemented tasks**: a task joins `check` in the commit that implements
+  it, never as a placeholder.
 - **ruff** formats and lints. Enabled rule sets: `E F W I N UP B A C4 SIM
   RET PTH TRY BLE S ASYNC DTZ T20 G LOG PIE PT RUF ERA PL`. Notably:
   - `T20`: no `print` outside `scripts/`;
@@ -75,6 +78,13 @@ its own. Binding for every change.
   cancels it.
 - Every await on the network sits inside a deadline from the call's budget
   (`host/retry.py`), not an ad hoc `wait_for`.
+- **One owner per retry policy.** Our adapters retry; libraries beneath them
+  do not. Where a library retries by default (LiveKit's `APIConnectOptions`,
+  an HTTP client's transport retries), set it to zero explicitly and test
+  the attempt count.
+- **Durations from the other side are relative.** A lifetime the host sends
+  is measured from receipt on the monotonic clock; absolute times are for
+  logs only.
 - Cancellation is not an error: catch `CancelledError` only to clean up, and
   re-raise it.
 
@@ -91,6 +101,12 @@ its own. Binding for every change.
   attacker a dimension to search along. The worker gets an opaque claim
   refusal from the host and does not try to explain it; the same rule applies
   to anything we refuse.
+
+- **Uncaught exceptions never reach a default handler.** Every process
+  (the server and each job process) installs `sys.excepthook`,
+  `threading.excepthook`, `sys.unraisablehook` and the asyncio loop's
+  exception handler, rendering type and frames only, never the message or
+  locals. Core dumps are disabled before any job process starts.
 
 ## Content and secrets: redaction belongs on the type
 
@@ -159,7 +175,7 @@ So redaction is a property of the type that holds the material.
 - Table-driven tests with `pytest.mark.parametrize` and ids; property tests
   for parsers, the ledger and anything with an invariant.
 - **Coverage floors** (branch): 100 % for `domain/`, `session/machine.py`,
-  `playback/`, `host/sse.py`, `contract/codec.py`,
+  `session/speech_queue.py`, `playback/`, `host/sse.py`, `contract/codec.py`,
   `telemetry/allowlist.py`; 90 % overall. Generated code is excluded.
 
 ## Documentation
@@ -177,7 +193,12 @@ So redaction is a property of the type that holds the material.
 - Added with `uv add`, named and justified in the task report, and checked by
   `mise run audit` (vulnerabilities, licence allow-list, the LLM and tool
   deny-list).
-- Only versions at least 14 days old. Updates come through reviewed Renovate
+- Only versions at least 14 days old.
+- **Licences:** what we ship (our images, our lockfile) uses only the
+  allow-list in the design (§9.4); any other licence is a named exception
+  with a reason. Third-party engines run as separate, unmodified, pinned
+  images and are outside that scope; never copy their code or binaries into
+  ours. Updates come through reviewed Renovate
   pull requests, never automatically.
 - No dependency that pulls in an LLM client or agent framework, even
   transitively. No LiveKit plugin for a cloud model or cloud inference.

@@ -1,14 +1,19 @@
 # Toolchain and tasks for voice-runtime.
 #
-# Single source of tool binary versions: CI installs mise and runs the same
-# tasks a developer runs. Python dev tools (ruff, mypy, pytest, pip-audit,
-# import-linter, pip-licenses, cyclonedx-bom) are pinned in uv.lock's `dev`
-# group, not here.
+# Single source of tool binary versions: CI installs mise (`mise install
+# --locked`) and runs the same tasks a developer runs. mise.lock, committed by
+# task S1, records the checksum of every binary fetched, per platform. Python
+# dev tools (ruff, mypy, pytest, pip-audit, import-linter, pip-licenses,
+# cyclonedx-bom, zizmor) are pinned in uv.lock's `dev` group, not here.
 #
 # This is the design-time skeleton: task names and meanings are fixed by
 # docs/design/voice-runtime-design.md §11.2. Each task fails loudly until the
-# build-plan task that implements it lands (design §13), so nothing passes by
-# doing nothing.
+# build-plan task named in it lands (design §13), so nothing passes by doing
+# nothing. `check` lists only implemented tasks: a task joins it in the commit
+# that implements it, and `check` passes from S1 on.
+
+[settings]
+lockfile = true
 
 [tools]
 python = "3.13.18"
@@ -37,7 +42,7 @@ description = "Fail if formatting would change anything."
 run = "echo 'not implemented: fmt-check (task S1)' >&2; exit 1"
 
 [tasks.lint]
-description = "ruff, import-linter, buf lint and breaking, hadolint, zizmor and the neutrality check."
+description = "ruff, import-linter, zizmor and the neutrality check (S1); buf lint and breaking (S2); hadolint (X2)."
 run = "echo 'not implemented: lint (task S1)' >&2; exit 1"
 
 [tasks.typecheck]
@@ -45,39 +50,35 @@ description = "mypy --strict over src/, conformance/src/ and tests/."
 run = "echo 'not implemented: typecheck (task S1)' >&2; exit 1"
 
 [tasks.test]
-description = "Inner loop: unit, port-suite and contract tests; no network, no LiveKit, no engines."
+description = "Inner loop: unit, port-suite and contract tests; no network, no LiveKit, no engines; coverage floors."
 run = "echo 'not implemented: test (task S1)' >&2; exit 1"
 
-[tasks.test-all]
-description = "test plus integration against a LiveKit dev server and the speech engines; skips fail when VOICE_RUNTIME_REQUIRE_INTEGRATION=1."
-run = "echo 'not implemented: test-all (task S6)' >&2; exit 1"
-
-[tasks.e2e]
-description = "The end-to-end scenario and the content canary across every sink."
-run = "echo 'not implemented: e2e (task X3)' >&2; exit 1"
-
-[tasks.conformance]
-description = "Run voice-host-v1 cases: runtime side against FakeHost, or host side against a target URL."
-run = "echo 'not implemented: conformance (tasks C1, X4)' >&2; exit 1"
-
 [tasks.audit]
-description = "Lock check, pip-audit with hashes, licence and model-licence allow-lists, gitleaks, the LLM/tool deny-list."
-run = "echo 'not implemented: audit (task X1)' >&2; exit 1"
+description = "uv lock --check and the LLM/tool deny-list (S1); pip-audit with hashes, licence policy, model licences, gitleaks (X1)."
+run = "echo 'not implemented: audit (task S1)' >&2; exit 1"
 
 [tasks.generate]
-description = "buf generate the contract code, write CONTRACT_COMMIT and conformance/tests.json. Output is committed."
+description = "buf generate the contract code; write CONTRACT_DIGEST and conformance/tests.json. Output is committed."
 run = "echo 'not implemented: generate (task S2)' >&2; exit 1"
 
 [tasks.gen-check]
-description = "Fail when generated code, CONTRACT_COMMIT, tests.json, prompts or fixtures are stale."
+description = "Fail when generated code, CONTRACT_DIGEST or tests.json are stale, or committed prompt and fixture audio fail their checksums."
 run = "echo 'not implemented: gen-check (task S2)' >&2; exit 1"
 
 [tasks.check]
-description = "The merge gate: fmt-check, lint, typecheck, test, gen-check, audit."
+description = "The merge gate. From S1: fmt-check, lint, typecheck, test, audit; gen-check joins in S2. Only implemented tasks, never a placeholder."
 run = "echo 'not implemented: check (task S1)' >&2; exit 1"
 
+[tasks.test-all]
+description = "test plus integration against a LiveKit dev server, then the engines; skips fail when VOICE_RUNTIME_REQUIRE_INTEGRATION=1."
+run = "echo 'not implemented: test-all (task S6b)' >&2; exit 1"
+
+[tasks.conformance]
+description = "Run voice-host-v1 cases: runtime side against FakeHost, or host side against a target URL at a given contract digest."
+run = "echo 'not implemented: conformance (tasks C7, X4)' >&2; exit 1"
+
 [tasks.engines]
-description = "Fetch or build the pinned whisper.cpp and Kokoro servers and models into a cache outside the repo, verifying checksums."
+description = "Fetch or build whisper.cpp (by commit), Kokoro (by digest or commit) and the models into a cache outside the repo, verifying checksums."
 run = "echo 'not implemented: engines (task M1)' >&2; exit 1"
 
 [tasks.prompts]
@@ -91,6 +92,10 @@ run = "echo 'not implemented: fixtures (task M6)' >&2; exit 1"
 [tasks.dev]
 description = "Start LiveKit dev server, the engines, FakeHost and the worker on free ports (never 8080); print them."
 run = "echo 'not implemented: dev (task M7)' >&2; exit 1"
+
+[tasks.e2e]
+description = "The end-to-end scenario on CPU engines and the content canary across every sink."
+run = "echo 'not implemented: e2e (task X3)' >&2; exit 1"
 
 [tasks.image]
 description = "Build the runtime and conformance images, lint and scan them, and write their SBOMs."
