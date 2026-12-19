@@ -11,7 +11,14 @@
 # build-plan task named in it lands (design §13), so nothing passes by doing
 # nothing. `check` lists only implemented tasks: a task joins it in the commit
 # that implements it, and `check` passes from S1 on.
+#
+# Platforms: linux/amd64 and linux/arm64 (CI and images), macOS on Apple
+# Silicon (development). GPU suites (`test-gpu`, `load`) run only on the
+# reference machines (B300 server, DGX Spark); design §2.3.
 
+# S0 found `mise install --locked` failing with "failed to resolve uv for
+# linux-arm64: lock-time provenance verification failed". S1 fixes it so the
+# lock works on macOS arm64, linux/amd64 and linux/arm64, and commits mise.lock.
 [settings]
 lockfile = true
 
@@ -24,8 +31,12 @@ uv     = "0.13.6"
 buf                          = "1.65.0"
 "pypi:protoc-gen-connectrpc" = "0.14.0"
 "pypi:protoc-gen-py"         = "0.7.0"
-# Integration and dev: the LiveKit server binary (`livekit-server --dev`).
-"ubi:livekit/livekit" = { version = "1.14.1", exe = "livekit-server" }
+# Integration and dev: the LiveKit server (`livekit-server --dev`), 1.14.1,
+# built from source commit 8a74bad9688b94282ffb8f511a1f6645738886d1 (tag
+# v1.14.1) on every platform: the release has no macOS asset, so the `ubi:`
+# backend is not usable (S0). S1 adds the pinned source-build entry here with
+# per-platform checksums in mise.lock; Go is pinned for that build.
+go = "1.27.5"
 # Supply chain and image gates.
 gitleaks = "8.30.1"
 hadolint = "2.17.0"
@@ -78,7 +89,7 @@ description = "Run voice-host-v1 cases: runtime side against FakeHost, or host s
 run = "echo 'not implemented: conformance (tasks C7, X4)' >&2; exit 1"
 
 [tasks.engines]
-description = "Fetch or build whisper.cpp (by commit), Kokoro (by digest or commit) and the models into a cache outside the repo, verifying checksums."
+description = "Fetch or build whisper.cpp (from its commit: Metal, or CUDA for linux/amd64 and linux/arm64), Kokoro (digest per arch, or commit) and the models into a cache outside the repo, verifying checksums."
 run = "echo 'not implemented: engines (task M1)' >&2; exit 1"
 
 [tasks.prompts]
@@ -98,9 +109,17 @@ description = "The end-to-end scenario on CPU engines and the content canary acr
 run = "echo 'not implemented: e2e (task X3)' >&2; exit 1"
 
 [tasks.image]
-description = "Build the runtime and conformance images, lint and scan them, and write their SBOMs."
+description = "Build the multi-arch (linux/amd64, linux/arm64) runtime and conformance images, lint and scan them, and write their SBOMs."
 run = "echo 'not implemented: image (task X2)' >&2; exit 1"
 
 [tasks.sbom]
 description = "Write a CycloneDX SBOM from uv.lock."
 run = "echo 'not implemented: sbom (task X2)' >&2; exit 1"
+
+[tasks.test-gpu]
+description = "On a reference machine (B300 or DGX Spark): the integration suite against the GPU engines."
+run = "echo 'not implemented: test-gpu (task G1)' >&2; exit 1"
+
+[tasks.load]
+description = "On a reference machine: the R6 load test; publishes sessions per GPU, p50/p95 latency and memory per job."
+run = "echo 'not implemented: load (task R6)' >&2; exit 1"

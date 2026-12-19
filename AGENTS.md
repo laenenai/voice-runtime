@@ -1,8 +1,8 @@
 # Working in this repository
 
-This is **voice-runtime**: an app-neutral live-voice worker in Python. It joins
-a LiveKit room for a host application, turns speech into text with a
-self-hosted Whisper engine, speaks the host's replies with a self-hosted Kokoro
+This is **voice-runtime**: an app-neutral, fully self-hosted live-voice worker
+in Python. It joins a LiveKit room for a host application, turns speech into
+text with a self-hosted Whisper engine, speaks the host's replies with a self-hosted Kokoro
 engine, and handles turn-taking and interruptions. It runs no language model
 and has no tools: **the host produces every answer and makes every decision.**
 
@@ -67,6 +67,20 @@ plan and reviews what you produce before it is accepted.
 - **The worker listens only to the named person's microphone.** Never
   subscribe to another track, and never register a data, text-stream or RPC
   handler.
+- **No LiveKit default is trusted.** Every `AgentServer`, `AgentSession`,
+  `session.start` and room option the design names (§5.6) is set
+  explicitly, to the stated value. Never rely on a default, and never set
+  `LIVEKIT_DEV_MODE`, `LIVEKIT_REMOTE_EOT_URL` or `LIVEKIT_INFERENCE_*`
+  (the worker refuses to start with them). The turn detector is always
+  `version="v1-mini"`.
+- **Playback facts come only from the audio sink's `playback_finished`,**
+  one item at a time, never from `SpeechHandle`. Items are always
+  interruptible.
+- **Never import `openai`** (a transitive dependency of `livekit-agents`),
+  `livekit.agents.llm` or LiveKit's inference model modules other than
+  `TurnDetector` and `VAD`. import-linter enforces it.
+- **Self-hosted only.** Nothing you add may call a service outside the
+  deployment: no hosted provider, no LiveKit Cloud feature.
 - **Ports come from the environment** or a free-port pick. Never hard-code a
   port, and never use 8080.
 
@@ -77,7 +91,8 @@ plan and reviews what you produce before it is accepted.
 - Integration and end-to-end tests need a LiveKit dev server and the speech
   engines. Use the ones the lead assigned to you, set their addresses
   explicitly on the command line, and never start, stop or remove a container
-  or a shared service. If a service is unavailable, **stop and report**; never
+  or a shared service. GPU suites (`test-gpu`, `load`) run only on the
+  reference machines, and only when the task says so. If a service is unavailable, **stop and report**; never
   start a substitute and never let a test pass by skipping.
 - Do not run `mise run check`, `test-all` or `e2e` yourself unless the task
   says so; the lead runs them once, in the merge gate.

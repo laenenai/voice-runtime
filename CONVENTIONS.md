@@ -9,6 +9,10 @@ its own. Binding for every change.
 
 - **Python 3.13**, `requires-python = "==3.13.*"`. This is a service, not a
   library; one interpreter version is tested and shipped.
+- **Platforms:** linux/amd64 and linux/arm64 (both built and tested in CI,
+  both in every image) and macOS on Apple Silicon for development. Nothing
+  may assume one architecture; a dependency without wheels for both linux
+  architectures is not accepted.
 - **mise** pins every tool binary (`mise.toml`), with checksums in the
   committed `mise.lock`; **uv** manages environments and the lock. Nothing is installed globally. Python dev tools (ruff, mypy,
   pytest and plugins, pip-audit, import-linter, pip-licenses, cyclonedx-bom)
@@ -20,7 +24,7 @@ its own. Binding for every change.
 - **Task names are fixed** (`mise.toml`): `fmt`, `fmt-check`, `lint`,
   `typecheck`, `test`, `test-all`, `e2e`, `conformance`, `audit`,
   `generate`, `gen-check`, `check`, `engines`, `prompts`, `fixtures`, `dev`,
-  `image`, `sbom`. `check` is the merge gate and passes on every commit from
+  `image`, `sbom`, `test-gpu`, `load`. `check` is the merge gate and passes on every commit from
   the scaffold task on. A task is implemented when the thing it runs exists;
   until then it fails loudly with "not implemented". **`check` lists only
   implemented tasks**: a task joins `check` in the commit that implements
@@ -196,9 +200,23 @@ So redaction is a property of the type that holds the material.
 - Only versions at least 14 days old.
 - **Licences:** what we ship (our images, our lockfile) uses only the
   allow-list in the design (§9.4); any other licence is a named exception
-  with a reason. Third-party engines run as separate, unmodified, pinned
+  with a reason. The one named exception today is the
+  `livekit-local-inference` wheel (Apache-2.0 AND the LiveKit Model
+  License), whose `MODEL_LICENSE` hash the audit checks. Third-party engines run as separate, unmodified, pinned
   images and are outside that scope; never copy their code or binaries into
   ours. Updates come through reviewed Renovate
   pull requests, never automatically.
-- No dependency that pulls in an LLM client or agent framework, even
-  transitively. No LiveKit plugin for a cloud model or cloud inference.
+- No dependency that pulls in an LLM client or agent framework, with one
+  named transitive exception: `openai`, which `livekit-agents` requires and
+  imports. Our code never imports it (import-linter), the session has no LLM
+  and no tools, `llm_node` raises, and the egress allow-list and the
+  loopback-only test prove nothing leaves for a model API. A new exception
+  is a reviewed change to `tests/guards/deny_packages.toml`.
+- No `livekit-plugins-*` package at all: the VAD and the turn detector come
+  from `livekit-local-inference`, our engines from our own adapters. No
+  cloud model or cloud inference, ever: the deployment is fully
+  self-hosted.
+- **Library defaults are not trusted.** Where a library's default changes
+  behaviour the design cares about (publishing, retries, text transforms,
+  model selection, bind addresses), set the value explicitly and assert it in
+  a test.

@@ -1,14 +1,19 @@
 # voice-runtime: design
 
-- **Status:** draft 2.1, 2026-12-19. Draft 1 (8f35801) was reviewed twice
+- **Status:** draft 2.2, 2026-12-19. Draft 2.2 applies the findings of the
+  S0 spike (`spikes/s0/REPORT.md` on branch `spike/s0`) and two owner
+  decisions: a fully self-hosted deployment, and the hardware targets
+  (§2.3). Before that, draft 2.1, Draft 1 (8f35801) was reviewed twice
   (an independent review and a host review), both "accept with changes";
   draft 2 (93efc77) applied them, and the host's second look at draft 2
-  left four should-fix items, applied here. Appendix A maps each finding to
+  left four should-fix items, applied in 2.1. Appendix A maps each finding to
   its change.
   Nothing is built before the runtime lead and the first host's lead accept
-  this document and the contract text in §4. One question waits for the
-  owner (§14 Q2), marked **pending owner decision Q2** where it applies.
+  this document and the contract text in §4.
 - **Repository:** `github.com/laenenai/voice-runtime` (public, MIT).
+- **Deployment promise:** fully self-hosted. Every component, engine and
+  model runs inside the operator's own deployment; nothing calls a hosted
+  provider or LiveKit Cloud (owner decision, §14 Q2).
 - **Binding companions:** `AGENTS.md` (how implementers work), `CONVENTIONS.md`
   (house style), `mise.toml` (tool pins and task names).
 - **Words used here:**
@@ -32,11 +37,11 @@ voice-runtime lets a person talk to a host application's assistant in real
 time. It is a LiveKit Agents worker, written in Python, that:
 
 1. joins a LiveKit room when the host dispatches it;
-2. turns the person's speech into text with the configured speech-to-text
-   engine (self-hosted Whisper is the reference);
+2. turns the person's speech into text with the configured self-hosted
+   speech-to-text engine (whisper.cpp is the reference);
 3. hands that text, verbatim, to the host;
-4. speaks the host's replies with the configured text-to-speech engine
-   (self-hosted Kokoro is the reference);
+4. speaks the host's replies with the configured self-hosted text-to-speech
+   engine (Kokoro is the reference);
 5. handles turn-taking: it detects the end of a turn, stops speaking at once
    when the person interrupts, and reports exactly what was played.
 
@@ -76,9 +81,8 @@ prompts in the language-model sense, and no knowledge of any host.
 - A client SDK. Clients use LiveKit's own SDKs.
 - Moving a live session to another worker (§7.4, §14 Q3).
 - Training or tuning speech models.
-
-Whether a vetted hosted speech provider is supported is **pending owner
-decision Q2** (§5.8).
+- Hosted speech providers or any hosted inference. v1 supports self-hosted
+  engines only (owner decision, §14 Q2).
 
 ### 1.3 Anti-goals: it fails even if it works
 
@@ -90,9 +94,13 @@ decision Q2** (§5.8).
   normalises whitespace and Unicode form (§4.6).
 - **It keeps or leaks content.** Audio, transcripts or reply text in a log,
   metric label, span, error message, file, temp file or crash dump.
-- **It switches engines quietly.** A fallback to another engine, model,
-  voice or provider that nobody configured, or LiveKit's cloud inference
-  used without being asked.
+- **It switches engines quietly.** A fallback to another engine, model or
+  voice that nobody configured.
+- **It leaves the deployment.** Any call to a service outside the operator's
+  deployment: a hosted speech provider, LiveKit's cloud inference or
+  LiveKit Cloud's recording and observability uploads. The deployment is
+  fully self-hosted, and a loopback-only network test proves the worker needs
+  nothing else (§5.6).
 - **It knows its hosts.** A host product's name, data model or rule in
   code, configuration, tests or documentation. A neutrality check enforces it
   (§9.3).
@@ -136,17 +144,22 @@ host, which is cheap.
 ### 2.1 Third-party components
 
 All are used off the shelf and pinned exactly: Python packages in `uv.lock`
-(with hashes), tool binaries in `mise.lock` (with checksums), engines,
-servers and models in `versions.lock.toml` (with commit SHAs, image digests
-and file checksums).
+(with hashes), tool binaries in `mise.lock` (with per-platform checksums),
+engines, servers and models in `versions.lock.toml` (with commit SHAs, image
+digests per architecture and file checksums).
 
-| Component | Used for | Pinned at design time |
+| Component | Used for | Pinned |
 |---|---|---|
-| LiveKit server | media, explicit dispatch, TURN in production | 1.14.1 (2026-12-16) |
-| `livekit-agents` (Python, Apache-2.0) | room participation, Silero VAD, the turn detector, interruption, playout tracking, drain, load reporting | 1.9.6 (2026-12-18); task S0 confirms the local turn detector at this release (§5.6) |
-| whisper.cpp server (MIT) | speech to text: the reference engine | the commit SHA of tag v1.9.6 (2026-11-23), built from source |
-| Kokoro-FastAPI (Apache-2.0) | text to speech: the reference engine | v0.10.0 (2026-11-08): image by digest; native dev install by commit SHA |
-| Models | Whisper `large-v3-turbo` (dev, production), `base.en` (CI); Kokoro-82M (Apache-2.0) with one reference voice; Silero VAD (MIT); LiveKit's turn-detector weights (LiveKit Model License, §9.4) | SHA-256 in `versions.lock.toml` |
+| LiveKit server | media, explicit dispatch, TURN in production | 1.14.1, **built from source** at commit `8a74bad9688b94282ffb8f511a1f6645738886d1` (tag v1.14.1) for every platform; the release has no macOS binary, so the `ubi:` backend cannot be used. Per-platform checksums in `mise.lock` (S1). |
+| `livekit-agents` (Apache-2.0) | room participation, interruption, playout, drain, load reporting | **1.9.1** (2026-12-02). 1.9.6 was under the 14-day rule at S0; S0 gave identical results on both. |
+| `livekit-local-inference` (Apache-2.0 AND LiveKit Model License) | the local `v1-mini` turn detector **and** the session's VAD (Silero), both embedded in one native wheel; a mandatory dependency of `livekit-agents` 1.9.x | **0.3.2** (2026-11-17); wheels for macOS arm64, linux x86_64 and linux aarch64; pinned by wheel hash in `uv.lock` |
+| whisper.cpp server (MIT) | speech to text: the reference engine | the commit of tag v1.9.6, **built from source for every target** (there are no linux/arm64 + CUDA release binaries) |
+| Kokoro-FastAPI (Apache-2.0) | text to speech: the reference engine | v0.10.0: the upstream GPU images, which upstream publishes for linux/amd64 and linux/arm64, pinned **per architecture by digest**; native dev install by commit SHA (§2.3) |
+| Models | Whisper `large-v3-turbo` (dev, production), `base.en` (CI); Kokoro-82M (Apache-2.0) with one reference voice | SHA-256 in `versions.lock.toml`. The VAD and turn-detector weights live inside the `livekit-local-inference` wheel and are pinned by its hash. |
+
+**Not used:** `livekit-plugins-silero` and `livekit-plugins-turn-detector`
+(the deprecated text-based detector, which needs STT text and downloads
+weights). Both are on the deny-list (§9.3).
 
 Each pin is re-checked when task M1 lands, and only versions at least 14 days
 old are taken (§9.4).
@@ -178,7 +191,10 @@ old are taken (§9.4).
     off, and the adapter always sends 16 kHz mono 16-bit WAV, which needs no
     conversion;
   - it has no authentication, so it is reachable only from worker pods
-    (NetworkPolicy) or on loopback (§9.7).
+    (NetworkPolicy) or on loopback (§9.7);
+  - we build it from the pinned commit for every target (§2.3), with the
+    CUDA architectures of both GPU targets set explicitly, so the binary
+    never relies on PTX just-in-time compilation at start-up.
 - **Text to speech: Kokoro-FastAPI.** OpenAI-compatible `/v1/audio/speech`
   with streamed PCM, CPU and GPU images, actively maintained [S9][S10].
   Facts the design depends on:
@@ -194,8 +210,45 @@ old are taken (§9.4).
     tmpfs;
   - it supports API keys (`API_KEYS`); the reference deployment sets one, and
     the worker reads it from a file;
-  - its phonemiser uses espeak-ng (GPL-3.0); see §9.4 for why that is
-    outside our distribution.
+  - its phonemiser uses espeak-ng (GPL-3.0); see §9.4 for how that stays
+    outside our runtime image;
+  - upstream publishes CUDA images for linux/amd64 and linux/arm64. M1
+    verifies the pinned digests on both reference machines (B300's and
+    GB10's compute capabilities); if an architecture's upstream image does
+    not run there, we build that architecture ourselves, reproducibly, from
+    the pinned commit, unmodified, as a separate engine image (§9.4).
+
+### 2.3 Hardware targets
+
+| Target | Platform | Role |
+|---|---|---|
+| NVIDIA B300-class datacenter GPU servers | linux/amd64 + CUDA | **production reference** |
+| NVIDIA DGX Spark (GB10, compute capability 12.1) | linux/arm64 + CUDA | **supported target**, typically customer-owned |
+| Apple Silicon Mac | macOS arm64, Metal | development only; not a production target |
+
+- **The worker is CPU-only** (VAD and turn detection run on the CPU inside the
+  `livekit-local-inference` wheel); the GPUs serve the engines. The worker
+  image is one signed multi-arch image for linux/amd64 and linux/arm64.
+- **whisper.cpp** is built from the pinned commit for both linux targets with
+  a pinned CUDA toolkit version that supports both GPUs, and
+  `CMAKE_CUDA_ARCHITECTURES` naming both compute capabilities (B300's is
+  confirmed on the machine in M1; GB10's is 12.1), and for macOS with Metal.
+- **Kokoro** is pinned per architecture by digest, or built by us per §2.2.
+- **Both linux architectures are in the CI build matrix** (native arm64
+  runners, not emulation) and in every release.
+- **What runs where:**
+
+  | Where | Runs |
+  |---|---|
+  | GitHub-hosted CI, both architectures, no GPU | `check`; integration with LiveKit and fake engines; integration and e2e with CPU engines (`base.en`, Kokoro CPU); image builds, scans, SBOMs, signing |
+  | The reference machines (B300 server, DGX Spark) | `mise run test-gpu` (the integration suite against the GPU engines) and `mise run load` (R6), per target |
+  | Developer Macs | everything except the GPU suites; engines on Metal and CPU |
+
+  The GPU suites are triggered manually on the reference machines until a
+  self-hosted runner exists for each target; providing those runners is an
+  open infrastructure item (§14 Q6). Releases record which GPU suite run,
+  on which machine and commit, they rely on.
+
 
 ## 3. What the runtime guarantees
 
@@ -496,6 +549,9 @@ enum StopCause {
   STOP_CAUSE_EXPIRED = 3;           // a prompt not started within its ttl
   STOP_CAUSE_PERSON_AWAY = 4;       // the person disconnected
   STOP_CAUSE_SESSION_END = 5;       // the session is ending
+  STOP_CAUSE_TURN_END = 6;          // the person's turn ended while it played,
+                                    // even if the speech was shorter than the
+                                    // barge-in minimum
 }
 ```
 
@@ -504,10 +560,23 @@ enum StopCause {
   playing, the snapshot names it in `playing_item_id`, even when the speech
   is shorter than the barge-in minimum and nothing was cut. If the speech
   then also cut it, a separate `ReportPlayback(cut_off{BARGE_IN})` with a
-  lower `seq` than the utterance says so.
-- **"Completed" means played out to the room:** every audio frame of the item
-  was handed to the published track and LiveKit's playout for it finished
-  without interruption.
+  lower `seq` than the utterance says so. A turn that **ends** while an item
+  plays always cuts it (`TURN_END`), even when the speech was shorter than
+  the barge-in minimum; LiveKit does this, and the worker reports it as
+  such.
+- **"Completed" means played out to the room.** The worker plays **one item
+  at a time** and takes its facts only from the audio sink's
+  `playback_finished(playback_position, interrupted)` event, never from
+  LiveKit's `SpeechHandle` (whose `interrupted` means only "an interrupt was
+  requested", and which has no position; S0 found a case where it said
+  interrupted while the whole item was heard).
+  - `duration_ms` is our own count of the item's samples;
+  - `played_ms = min(playback_position, duration_ms)`;
+  - completed = `interrupted == False`;
+  - an interrupt that lands in the item's last few milliseconds is reported
+    as `cut_off` with `played_ms == duration_ms`. **The contract allows
+    that:** the item was stopped, even though all its audio had been pushed.
+    A host that wants "heard in full" uses `completed`, not `played_ms`.
 - **Timing caveats the host must allow for.** The worker's timestamps are
   taken at the worker:
   - completion is recorded when playout at the worker finishes, **before**
@@ -752,6 +821,8 @@ Representative cases (the full list is task C7's):
 | `playback.barge_in` | runtime | speech over a prompt → `cut_off{BARGE_IN}` with a lower `seq` than the utterance |
 | `playback.complete_then_answer` | runtime | prompt played out, then speech → `last_completed_item_id = prompt`, `playing_item_id` empty |
 | `playback.exactly_once` | runtime | generated sequences: each item ends in exactly one terminal state, reported once; never a false completion |
+| `playback.cut_at_end` | runtime | an interrupt in an item's last milliseconds is reported as the sink saw it: `cut_off` (possibly with `played_ms == duration_ms`) when the sink says interrupted, `completed` only when it says not interrupted |
+| `playback.turn_end_cut` | runtime | a turn ending during playout, with speech below the barge-in minimum, cuts the item with `TURN_END` |
 | `reply.late_segment_superseded` | runtime | a segment of an earlier reply is dropped (`SUPERSEDED`) |
 | `reply.late_segment_after_barge_in` | runtime | a segment of the current reply after a barge-in is dropped (`BARGE_IN`) |
 | `prompt.ordering` | runtime | a prompt plays after the current item and before queued segments |
@@ -950,8 +1021,11 @@ person can speak while the worker speaks:
 - **Speaking** (driven by the pure `SpeechQueue`, §4.7): `SILENT` ⇄
   `PLAYING(item)`. Barge-in (VAD speech lasting at least
   `BARGE_IN_MIN_SPEECH_S` while `PLAYING`) → stop audio at once, cut off the
-  item, close the current reply, drop the queue. `reply.start` → supersede.
-  Each terminal outcome → ledger → `ReportPlayback`.
+  item, close the current reply, drop the queue. A turn that ends while
+  `PLAYING` → the same, with cause `TURN_END`, even below the minimum.
+  `reply.start` → supersede. Each terminal outcome (from the sink's
+  `playback_finished`) → ledger → `ReportPlayback`. One item plays at a time;
+  the next starts only after the previous one's `playback_finished`.
 
 **Idle** means neither the person nor the worker has spoken for 120 s. Both
 directions reset it.
@@ -967,8 +1041,9 @@ row. `test_every_end_path_reports_and_leaves` asserts that every path to
   completed, cut off (time, cause, played ms) or dropped (cause). It assigns
   `seq` values, produces snapshots and events, and enforces exactly one
   terminal state per item. It is pure and is the only source of playback
-  facts; the media adapter reports raw playout events to it and nothing else
-  writes facts.
+  facts; the media adapter reports the sink's `playback_started` and
+  `playback_finished` events to it (one item at a time, so each event
+  belongs to exactly one item), and nothing else writes facts.
 - **`SpeechQueue`** implements §4.7's rules: the current reply and whether it
   is open, the prompt lane ahead of segments, `ttl_ms` expiry from receipt,
   supersede and barge-in drops. It is pure and returns `Speak`, `Stop` and
@@ -998,77 +1073,171 @@ readiness). They are reported in playback facts with reserved item ids
 ### 5.6 LiveKit adapter
 
 The worker uses `livekit-agents`' `AgentSession` for media, VAD, the turn
-detector, interruption and playout, with **no LLM**:
+detector, interruption and playout, with **no LLM**. **No LiveKit default is
+trusted:** S0 showed that the defaults publish transcripts into the room,
+accept requests from any participant, rewrite host text and can resolve the
+turn detector to LiveKit's cloud. Every option below is set explicitly, and
+`test_session_options_explicit` asserts each value on the live session.
+
+**Server:**
 
 - `AgentServer` with `agent_name` from configuration, so dispatch is
   explicit only; an unnamed worker would be dispatched to every room [S2].
-- `AgentSession(stt=…, tts=…, vad=silero, turn_detection=<local detector>,
-  llm=None)`. The STT and TTS objects are thin adapters over
-  `speech.ports`, not LiveKit's OpenAI plugin, which would pull an LLM client
-  library into the graph (§9.3).
-- **LiveKit's connection options** are set explicitly:
-  `APIConnectOptions(max_retry=0, timeout=<the per-attempt limit of §7.2>)`
-  for STT and TTS, so LiveKit never retries behind our policy. A port-suite
-  case (`attempt_count_matches_policy`) counts the requests a fake engine
-  receives for a failing call and asserts it equals §7.2's attempt count.
-- **Turn detector:** LiveKit's multimodal detector in its **local `v1-mini`**
-  form, which runs on the CPU from audio alone [S3]. The cloud `v1` form calls
-  LiveKit's inference service, and its `local_fallback` switches models
-  silently; both are anti-goals, so the local form is selected explicitly,
-  `local_fallback` is irrelevant and off, and a test asserts no network call
-  leaves for inference. Endpointing starts at the documented defaults for
-  the multimodal detector (`min_delay` 0.3 s, `max_delay` 2.5 s) and is tuned
-  on synthetic audio (§13). **Risk:** at `livekit-agents` 1.9.6 the source
-  tree shows `livekit-plugins-turn-detector` (text-based, needs STT text)
-  and `inference/decision_model.py`, and I could not confirm where the local
-  `v1-mini` multimodal detector is exposed. Task S0 settles it before any
-  C-task; if the local audio-only detector is not available at a pinnable
-  release, this section is redesigned (the text-based English model needs
-  transcripts at each pause, which changes the STT design).
-- **The user turn hook:** `Agent.on_user_turn_completed` hands the turn to
-  the session runner and raises `StopResponse`, so the framework never tries
-  to generate a reply [S4]. S0 confirms this works with `llm=None`.
-- **Speaking:** each item is spoken with `session.say(…,
-  allow_interruptions=True, add_to_chat_ctx=False)`; its `SpeechHandle`
-  gives the playout result the ledger needs. Fixed prompts are passed as
-  audio, not text. S0 confirms the handle reports interruption and full
-  playout truthfully.
-- **Interruption:** `BARGE_IN_MIN_SPEECH_S = 0.5` (LiveKit's default) [S11],
-  a code constant tuned by task M8 on echo-heavy synthetic audio;
-  `resume_false_interruption` is **off** in v1: a cut is a cut, which keeps
-  the ledger simple and truthful. Short barge-ins are measured
-  (`voice_runtime.barge_in.speech_duration`, §10.2) so false cuts in cars are
-  visible.
-- **Room I/O, limited to the named person's microphone:**
-  - auto-subscribe off; the worker subscribes only to the track whose
-    participant identity is the `participant_identity` from `RedeemClaim`
-    and whose source is the microphone;
-  - every other participant's tracks, and the named person's non-microphone
-    tracks (screen-share audio, any video), are never subscribed;
-  - no handlers for data messages, text streams or byte streams; no RPC
-    methods registered (LiveKit answers "unsupported");
-  - text input off; **transcription output off** (LiveKit would otherwise
-    publish the person's transcript and the spoken text into the room, which
-    is content leaving through a second channel);
-  - `close_on_disconnect` off, so the runner owns `PERSON_AWAY`.
-  - Test: `test_ignores_everything_but_named_microphone` (a room opened for
-    three in the test: a third participant publishes audio, sends data and
-    calls RPC; the named person publishes screen-share audio; none of it
-    produces an utterance, a subscription or a handler call).
-- **LiveKit Cloud features off:** no cloud inference, no session recording
-  or observability upload, and no cloud-only noise cancellation plugin.
-  Echo cancellation and noise suppression are the client's (voice-chat
-  audio modes on phones, the browser's AEC).
-- **Telemetry:** `livekit-agents` emits spans with content attributes
-  (`lk.pii.user_input`, `lk.pii.response.text`, `lk.pii.user_transcript`,
-  room names, identities) [S12]. The worker never hands LiveKit's telemetry
-  module a tracer provider, and every span from any library passes through
-  the `AllowListSpanProcessor` (§10.3), which drops every attribute not on
-  the allow-list.
-- `livekit-agents` itself contains LLM abstractions and cloud-model modules;
-  that cannot be avoided by choice of package. The guards are that we never
-  import or instantiate them (§9.3) and that the live session has no LLM and
-  no tools (`test_agent_has_no_llm_and_no_tools`).
+- `host` and `port` from configuration (`VOICE_RUNTIME_HEALTH_HOST`,
+  `VOICE_RUNTIME_HEALTH_PORT`); the default binds every interface.
+- Our own `load_fnc` (§7.5) replaces the default CPU-based one, which shed a
+  dispatch on a busy development machine in S0.
+
+**Session** (the settings S0 proved clean, at `livekit-agents` 1.9.1):
+
+```python
+await ctx.connect(auto_subscribe=AutoSubscribe.SUBSCRIBE_NONE)
+# then subscribe only the named person's microphone track (below)
+
+AgentSession(
+    stt=<our STT adapter>, tts=<our TTS adapter>,          # no llm
+    vad=inference.VAD(),                                    # local, in livekit-local-inference
+    turn_handling=TurnHandlingOptions(
+        turn_detection=inference.TurnDetector(version="v1-mini"),
+        endpointing={"min_delay": 0.3, "max_delay": 2.5},
+        interruption={"enabled": True, "mode": "vad",
+                      "min_duration": BARGE_IN_MIN_SPEECH_S,
+                      "resume_false_interruption": False,
+                      "false_interruption_timeout": None},
+        preemptive_generation={"enabled": False},
+    ),
+    tts_text_transforms=None,          # host text verbatim (§3.2)
+    aec_warmup_duration=AEC_WARMUP_S,  # explicit; M8 decides the value
+    user_away_timeout=None,            # the runner owns PERSON_AWAY
+    conn_options=SessionConnectOptions(
+        stt_conn_options=APIConnectOptions(max_retry=0, timeout=<§7.2 per attempt>),
+        tts_conn_options=APIConnectOptions(max_retry=0, timeout=<§7.2 per attempt>),
+    ),
+)
+
+await session.start(
+    agent=<VoiceAgent>, room=ctx.room,
+    record=False,                      # no recording or upload
+    session_host=False,                # no lk.agent.session endpoint (below)
+    room_options=RoomOptions(
+        participant_identity=<named person>,
+        text_input=False, text_output=False,
+        audio_input=AudioInputOptions(pre_connect_audio=False),
+        close_on_disconnect=False,
+    ),
+)
+```
+
+- **`TurnHandlingOptions`**, not the deprecated keyword arguments.
+- **STT and TTS** are thin adapters over `speech.ports`, not LiveKit's
+  OpenAI plugin. LiveKit's connection options are `max_retry=0`, so our
+  adapter is the only retry policy; the port-suite case
+  `attempt_count_matches_policy` counts the attempts a fake engine receives.
+- **`tts_text_transforms=None`.** The default transforms strip markdown and
+  emoji from host text (S0: `… **bold** _x_ 😀` became `… bold x`), which
+  would break the verbatim guarantee (§3.2). `test_host_text_reaches_tts_verbatim`.
+- **`aec_warmup_duration`** is set explicitly. LiveKit's default of 3 s
+  suppresses barge-in at the start of every item; `AEC_WARMUP_S` starts at
+  0.5 s and M8 sets it from measurement.
+- **`session_host=False`.** By default the session publishes
+  `lk.agent.session` byte streams to every participant (S0 saw one carry the
+  transcript) and accepts `get_chat_history`, `get_agent_info` and
+  `run_input` requests from any participant.
+- **The one thing published** into the room is LiveKit's `lk.agent.state`
+  participant attribute (listening or speaking). It carries no content.
+
+**Turn detector and VAD: local, named, asserted.**
+
+- The detector is `inference.TurnDetector(version="v1-mini")`, which runs the
+  model embedded in the native `livekit-local-inference` wheel
+  (`livekit.local_inference.EOT`), on the CPU, from audio alone. The weights
+  are inside the wheel's binary: no download, no cache, no URL. The session's
+  VAD (`inference.VAD()`, Silero) is in the same wheel.
+- **`version="v1-mini"` is always explicit.** Without it, the detector
+  resolves to the **cloud** `v1` when `LIVEKIT_DEV_MODE=1` (set by LiveKit's
+  dev and console CLI) or `LIVEKIT_REMOTE_EOT_URL` is set, uses the LiveKit
+  API key as an inference credential, and with `local_fallback=True` falls
+  back silently. For `v1-mini`, `local_fallback` is a no-op.
+- **Interruption `mode="vad"`** is explicit too; the adaptive interruption
+  detector has the same cloud path.
+- **Start-up refuses** to run when `LIVEKIT_DEV_MODE`,
+  `LIVEKIT_REMOTE_EOT_URL` or any `LIVEKIT_INFERENCE_*` variable is set
+  (`ConfigError`, naming the variable). Development tooling never sets them.
+- **Start-up asserts** `turn_detection.model == "turn-detector-v1-mini"` on
+  the constructed session and fails readiness otherwise.
+- **Local prediction failures are counted.** A failed local prediction
+  becomes probability 1.0 ("end of turn after `min_delay`") and LiveKit only
+  logs it; the adapter counts it in
+  `voice_runtime.turn_detector.failures` (§10.2) so the silent degradation
+  is visible.
+- **Tests:** `test_turn_detector_is_local_v1_mini`; `test_refuses_cloud_env`;
+  `test_no_cloud_inference`, which runs a full session in a loopback-only
+  network (all non-loopback egress denied) and asserts turns are detected,
+  with a positive control that shows the defaults would have tried the
+  network.
+- **Memory:** about 370–450 MB per job process (S0 measured 368 MB peak for
+  the detector alone); R6 confirms.
+- **Quality:** S0's synthetic speech showed weak discrimination of
+  mid-sentence pauses; M8 tunes endpointing on better synthetic and
+  consented audio.
+
+**The turn hook and speaking.**
+
+- `Agent.on_user_turn_completed` hands the final transcript to the session
+  runner and raises `StopResponse`; `llm_node` is overridden to raise, so a
+  framework path that tries to generate a reply fails loudly [S4]. S0: every
+  turn reached the hook, the agent was never "thinking", `llm_node` was never
+  called.
+- Each item is spoken with `session.say(…, allow_interruptions=True,
+  add_to_chat_ctx=False)`. **Items are always interruptible:** if the
+  playing item is not interruptible, LiveKit skips the turn hook and logs
+  the transcript as the `extra` field `lk.pii.user_input`. Fixed prompts are
+  passed as audio.
+- **One item at a time.** The sink's `playback_started` and
+  `playback_finished` events carry no item id, so the adapter starts the next
+  item only after the previous one's `playback_finished`. Facts come only
+  from those events (§4.5).
+- M4a tests interrupts at −10, −1, 0, +10 and +15 ms from an item's end and
+  asserts the reported facts are truthful in each case.
+- **Interruption:** `BARGE_IN_MIN_SPEECH_S = 0.5`, a code constant tuned by
+  M8. With it, S0 measured 0.82–0.87 s from the person's speech start to the
+  cut (0.89 s to the last audio heard): input for M8 and §7.6.
+  `resume_false_interruption` is off: a cut is a cut. Short barge-ins are
+  measured (`voice_runtime.barge_in.speech_duration`, §10.2).
+
+**Room I/O, limited to the named person's microphone.**
+
+- `auto_subscribe=SUBSCRIBE_NONE`; the worker subscribes only to the track
+  whose participant identity is the `participant_identity` from
+  `RedeemClaim` and whose source is the microphone.
+- Every other participant's tracks, and the named person's non-microphone
+  tracks, are never subscribed.
+- No handlers for data messages, text streams or byte streams; no RPC methods
+  registered; `session_host=False`, so the session itself registers none
+  either (S0 confirmed: no text, byte or RPC handlers with these settings;
+  with defaults it registered `lk.chat`, `lk.agent.pre-connect-audio-buffer`
+  and `lk.agent.session`).
+- Text input and text output (transcription) off; pre-connect audio off.
+- **Test:** `test_ignores_everything_but_named_microphone`: a room opened for
+  three in the test; a third participant publishes audio, sends data and
+  calls RPC; the named person publishes screen-share audio; a catch-all
+  listener on every text and byte stream topic, data packet, legacy
+  transcription and attribute searches for canaries. Nothing but
+  `lk.agent.state` may arrive. A positive control runs the same scenario
+  with LiveKit's defaults and must see the leaks, so the test proves it can
+  see them.
+
+**Telemetry and logs.** `livekit-agents` emits spans with content attributes
+(`lk.pii.user_input`, `lk.pii.response.text`, `lk.pii.user_transcript`, room
+names, identities) [S12] and puts content into log records' `extra` fields.
+The worker never hands LiveKit's telemetry module a tracer provider; every
+span passes the `AllowListSpanProcessor` (§10.3); and the log formatter drops
+every `extra` field of `livekit.*` loggers (§10.4).
+
+**LLM code inside the framework.** `livekit-agents` contains LLM
+abstractions and depends on `openai`, which `import livekit.agents` imports.
+That cannot be avoided by choice of package; §9.3 makes it a named exception
+with guards.
 
 ### 5.7 Errors
 
@@ -1095,21 +1264,17 @@ detector, interruption and playout, with **no LLM**:
   `no_content_in_errors` and `attempt_count_matches_policy`).
 - **v1 adapters:** one per direction, speaking the OpenAI-compatible HTTP
   protocol (`/v1/audio/transcriptions` with `verbose_json`;
-  `/v1/audio/speech` with streamed PCM). The reference engines are
-  whisper.cpp and Kokoro (§2.2).
+  `/v1/audio/speech` with streamed PCM) to a **self-hosted** engine. The
+  reference engines are whisper.cpp and Kokoro (§2.2).
 - **One engine per direction per deployment, chosen by configuration**
   (`…_STT_ADAPTER`, URL, model; `…_TTS_ADAPTER`, URL, model, voice). There is
   no list of engines, no fallback and no runtime switch; changing engine is a
   configuration change, a restart and a conformance run.
+- **Any other engine must pass the same port suite,** run against that
+  engine, before it is used, and must run inside the deployment. v1 ships no
+  adapter for a hosted provider and supports none (owner decision, §14 Q2).
 - **Engines are invisible to the host.** Nothing in `voice-host-v1` names or
   depends on an engine, so a different engine never changes the contract.
-- **A vetted hosted provider — pending owner decision Q2.** The seam allows
-  one without contract changes: either through the same OpenAI-compatible
-  adapter, if the provider offers that protocol, or through a new adapter
-  that implements the same port and passes the same suite. What else such a
-  provider would need (data-processing agreement, region, retention off,
-  egress allow-list entry, credentials by file, its own e2e and canary
-  coverage) is listed in §14 Q2 and is not built until the owner decides.
 
 ## 6. Configuration
 
@@ -1120,6 +1285,9 @@ detector, interruption and playout, with **no LLM**:
   validates without starting. A failure names the variable, never its value.
 - **No configuration file in the repository** sets anything for a real
   deployment. Defaults exist only for values that are safe everywhere.
+- **Refused environment:** start-up fails if `LIVEKIT_DEV_MODE`,
+  `LIVEKIT_REMOTE_EOT_URL` or any `LIVEKIT_INFERENCE_*` variable is set
+  (§5.6), naming the variable.
 - **Secrets are file paths only** (`…_FILE`). The value is read at start-up
   into a `Secret`, re-read when the file changes, and never accepted
   directly in an environment variable: the settings model has no field that
@@ -1150,6 +1318,7 @@ detector, interruption and playout, with **no LLM**:
 | `VOICE_RUNTIME_TTS_ADAPTER` | enum | `openai_compatible` | the only v1 value |
 | `VOICE_RUNTIME_TTS_URL` / `_TTS_MODEL` / `_TTS_VOICE` | URL / str / str | — | |
 | `VOICE_RUNTIME_TTS_API_KEY_FILE` | path | none | |
+| `VOICE_RUNTIME_HEALTH_HOST` | IP | — | required; the address the agent server's HTTP endpoint binds (never all interfaces by default) |
 | `VOICE_RUNTIME_HEALTH_PORT` | int | — | required; liveness and readiness |
 | `VOICE_RUNTIME_MAX_SESSIONS` | int | 8 | per worker; R6 sets the default |
 | `VOICE_RUNTIME_MAX_SESSION_SECONDS` | int | 3600 | local hard cap |
@@ -1164,8 +1333,9 @@ changed by a reviewed commit, not by deployment.
 
 ### 6.3 Ports
 
-- The worker binds exactly one port, `VOICE_RUNTIME_HEALTH_PORT`, from the
-  environment.
+- The worker binds exactly one port, `VOICE_RUNTIME_HEALTH_PORT`, on
+  `VOICE_RUNTIME_HEALTH_HOST`, both from the environment and passed to
+  `AgentServer` explicitly.
 - Local tooling (`mise run dev`) picks free ports for LiveKit (signal, TCP,
   UDP range), both engines, `FakeHost` and the worker, and prints them.
 - **8080 is never used** by anything this repository starts. whisper.cpp's
@@ -1255,9 +1425,10 @@ Moving a live session to another worker is not in v1 (§14 Q3).
   no person's content. If the pinned LiveKit release cannot host an extra
   route, R1 reports it and the lead decides; a second port is not added by
   the implementer.
-- **Load reporting:** `load_fnc` returns
-  `max(cpu_load, active_sessions / MAX_SESSIONS)`, and **1.0 when not
-  ready**, so LiveKit stops dispatching to an unhealthy worker rather than
+- **Load reporting:** our own `load_fnc` replaces LiveKit's CPU-based
+  default (which shed a dispatch on a busy machine in S0). It returns
+  `active_sessions / MAX_SESSIONS`, and **1.0 when not ready**; CPU is
+  handled by sizing `MAX_SESSIONS` in R6, not by a noisy signal, so LiveKit stops dispatching to an unhealthy worker rather than
   sending sessions that would fail. `load_threshold = 0.75`.
 - **Hard cap:** a dispatch that arrives at `MAX_SESSIONS` is rejected at the
   job request, so LiveKit offers it to another worker.
@@ -1266,10 +1437,11 @@ Moving a live session to another worker is not in v1 (§14 Q3).
   per-process semaphore. Fleet-wide pressure is the engine's: its queue and
   its `429`, inside the turn's budget.
 - **Reply back-pressure:** at most 64 queued items (§4.7).
-- **Memory:** each job process holds VAD and the turn detector (about
-  310–340 MB per loaded copy of `v1-mini` [S3]); `MAX_SESSIONS` is set so the
-  pod's memory limit holds `MAX_SESSIONS + idle processes` copies with 20 %
-  headroom. R6 sets the default.
+- **Memory:** budget about 370–450 MB per job process (VAD and `v1-mini`
+  from `livekit-local-inference`; S0 measured 368 MB peak for the detector
+  alone); `MAX_SESSIONS` is set so the pod's memory limit holds
+  `MAX_SESSIONS + idle processes` with 20 % headroom. R6 sets the default
+  per target.
 
 ### 7.6 Latency
 
@@ -1280,14 +1452,20 @@ audio frame of the reply's first item is handed to the published track. It
 excludes the person's uplink and the client's playback path, which the worker
 cannot see.
 
-**Reference hardware for the budget:** both engines on an NVIDIA GPU
-(L4-class), the worker on a 4-vCPU compute-optimised node, all in one region
-with LiveKit. Apple Silicon (dev) and CPU-only engines (CI) are not held to
-it.
+**Reference machines for the budget** (§2.3):
+
+- **Production reference:** a B300-class linux/amd64 server, both engines on
+  its GPUs, the worker on CPU cores of the same or a neighbouring node, in one
+  site with LiveKit.
+- **Supported target:** a DGX Spark (GB10, linux/arm64), engines and worker
+  on the one machine.
+
+R6 reports each separately. Apple Silicon (development) and CPU-only engines
+(CI) are not held to the budget.
 
 | Stage | p50 | p95 | Measured by worker? |
 |---|---|---|---|
-| End-of-turn detection after speech stops | 0.40 s | 0.70 s | yes |
+| End-of-turn detection after speech stops (S0: 0.26 s on synthetic speech) | 0.40 s | 0.70 s | yes |
 | STT queue wait at the engine | 0.02 s | 0.20 s | yes (inside STT time) |
 | STT for a turn of up to 8 s | 0.25 s | 0.45 s | yes |
 | `PostUtterance` round trip | 0.03 s | 0.10 s | yes |
@@ -1301,10 +1479,14 @@ it.
 
 - p95s are not additive; the paper sum overstates the real p95. The table is
   a budget for each stage, not a prediction of the total.
-- **The objective comes from R6, not from this table.** R6 runs the
-  reference hardware at the target concurrency and records the worker
-  metric's p50 and p95 and a client-side measurement from a scripted
-  participant. Those numbers become the committed objective (or the target
+- **Barge-in reaction** is a separate figure, not in the total: S0 measured
+  0.82–0.87 s from the person's speech start to the cut with
+  `BARGE_IN_MIN_SPEECH_S = 0.5`. M8 tunes it; R6 reports it.
+- **The objective comes from R6, not from this table.** R6 runs **each
+  reference machine** at increasing concurrency and publishes, per target,
+  **sessions per GPU** at which p95 still meets the objective, plus p50 and
+  p95 of the worker metric, a client-side measurement from a scripted
+  participant, and memory per job process. Those numbers become the committed objective (or the target
   is renegotiated); until then 1.2 s / 2.0 s at the worker is provisional.
 - If the objective is missed, endpointing (the largest term) is tuned first,
   then STT model size.
@@ -1321,7 +1503,8 @@ it.
 | Integration | the full worker with a real `livekit-server --dev` (from `mise`), `FakeHost`, fake speech engines, and a scripted test participant publishing synthetic audio; then the same with real whisper.cpp (`base.en`) and Kokoro on CPU | `FakeHost` | `mise run test-all`; CI on every PR from task S6b | < 10 min |
 | End to end | one scripted conversation (§8.4) plus the canary across every sink, on CPU engines; functional assertions only, generous timeouts, no latency assertions | `FakeHost` | `mise run e2e`; CI on every PR and release | < 15 min |
 | Host-side conformance | `FakeRuntime` against `FakeHost` here (proves the runner); against a real host in the host's CI | — | `mise run conformance` | < 3 min |
-| Load | concurrent synthetic sessions on the reference hardware; latency, memory, the session cap | `FakeHost` with a fixed reply delay | R6, and before each release | — |
+| GPU integration | the integration suite against the GPU engines (whisper.cpp CUDA, Kokoro GPU) | `FakeHost` | `mise run test-gpu` on each reference machine (§2.3); manual until self-hosted runners exist | < 15 min |
+| Load | concurrent synthetic sessions on each reference machine; sessions per GPU, latency, memory, the session cap | `FakeHost` with a fixed reply delay | `mise run load` (R6), and before each release | — |
 
 ### 8.2 Rules
 
@@ -1359,7 +1542,13 @@ it.
 | `test_no_llm_or_tool_dependencies` | lockfile and import graph contain no deny-listed package (§9.3) | S1 |
 | `test_neutrality` (via `scripts/neutrality_check.py`) | §9.3 | S1 |
 | `test_agent_has_no_llm_and_no_tools` | the live `AgentSession` has `llm is None` and no tools | S6a |
-| `test_no_cloud_inference` | with networking to everything but the test's own services blocked, a full session succeeds | M4a |
+| `test_no_cloud_inference` | in a loopback-only network, a full session detects turns; a positive control shows LiveKit's defaults would have tried the network | M4a |
+| `test_turn_detector_is_local_v1_mini` / `test_refuses_cloud_env` | §5.6 | M4a |
+| `test_session_options_explicit` | every LiveKit option of §5.6 has its stated value on the live session | M4a |
+| `test_host_text_reaches_tts_verbatim` | `tts_text_transforms=None`: markdown and emoji arrive at the TTS port unchanged | M4a |
+| `test_facts_near_item_end` | interrupts at −10, −1, 0, +10, +15 ms from an item's end report truthful facts | M4a |
+| `test_turn_end_cuts_below_minimum` | a turn ending during playout cuts the item with `TURN_END` | M4b |
+| `test_livekit_extra_fields_dropped` | no `extra` field of a `livekit.*` record is emitted | R5 |
 | `test_no_secret_in_any_rendering` / `test_no_content_in_any_rendering` | `Secret`, `Content` and every type holding one (§9.2) | S3 |
 | `test_errors_carry_no_content` | every exception type with canary inputs | S3, extended per task |
 | `test_uncaught_exceptions_carry_no_content` | an exception with canary content raised in the main thread, a thread and an asyncio task of a job process prints none of it | R5 |
@@ -1368,7 +1557,7 @@ it.
 | `test_span_attributes_on_allow_list` | every exported span attribute, including LiveKit's | R4 |
 | `test_log_fields_on_allow_list` | every emitted log record, including third-party | R5 |
 | `test_every_end_path_reports_and_leaves` | §5.3 | C2 |
-| `test_transcription_output_disabled` | no text stream is published into the room | M4a |
+| `test_transcription_output_disabled` | no text stream, byte stream or transcription is published into the room; only `lk.agent.state` | M4a |
 | `test_ignores_everything_but_named_microphone` | §5.6 | M4a |
 | `test_settings_secrets_are_files` | §6.1 | S4 |
 | `test_runtime_image_has_no_conformance_package` and `…_no_espeak` | §5.2, §9.4 | X2 |
@@ -1468,13 +1657,26 @@ token.
   `faulthandler` stays on: it prints only frames.
 - **Deny-list test** (`test_no_llm_or_tool_dependencies`): fails if
   `uv.lock` contains any of a committed list of LLM clients, agent and tool
-  frameworks and LiveKit LLM/realtime plugins (for example `openai`,
-  `anthropic`, `google-genai`, `langchain*`, `llama-index*`,
-  `livekit-plugins-openai`, `livekit-plugins-anthropic`,
-  `livekit-plugins-google`, `mcp`), or if `voice_runtime` imports
-  `livekit.agents.llm`, `livekit.agents.inference` cloud models,
-  `function_tool` or any `llm.LLM` subclass. The list lives in
-  `tests/guards/deny_packages.toml`; removing an entry is a reviewed change.
+  frameworks and LiveKit model plugins (for example `anthropic`,
+  `google-genai`, `langchain*`, `llama-index*`, `mcp`, every
+  `livekit-plugins-*` including `-openai`, `-silero` and `-turn-detector`),
+  unless the package is a **named transitive exception** in the same file.
+  The list lives in `tests/guards/deny_packages.toml`; removing an entry or
+  adding an exception is a reviewed change.
+- **Named transitive exception: `openai`.** `livekit-agents` 1.9.x depends on
+  `openai` and `import livekit.agents` imports it, so "no LLM client, even
+  transitively" cannot hold. The exception is pinned to the version in
+  `uv.lock` and is guarded by four checks:
+  1. **our code never imports it:** import-linter forbids `voice_runtime`
+     importing `openai`, `livekit.agents.llm`, `livekit.agents.inference.llm`
+     and the other `inference` model modules except `TurnDetector` and
+     `VAD`, and `function_tool`;
+  2. **no LLM and no tools:** `test_agent_has_no_llm_and_no_tools` on the live
+     session;
+  3. **`llm_node` raises:** our agent overrides it to raise, so a framework
+     path that tries to generate fails loudly (§5.6);
+  4. **egress allow-list:** the NetworkPolicy (§9.5) and the loopback-only
+     test (`test_no_cloud_inference`) prove nothing leaves for a model API.
 - **Neutrality check** (`scripts/neutrality_check.py`, part of `lint` from
   S1): fails if any tracked file contains a term from a deny-list of host
   product names. The list is **not in the repository** (it would itself name
@@ -1516,19 +1718,32 @@ token.
   - **Allowed for what we ship** (our images and our lockfile): MIT,
     BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, PSF-2.0, MPL-2.0, Unlicense,
     0BSD, Zlib.
-  - **Named exception: the LiveKit Model License** for the turn-detector
-    weights. It permits use, reproduction and distribution of the weights
-    only together with LiveKit Agents, requires its notice to be reproduced,
-    and forbids using the model or its outputs to develop other models
-    (`MODEL_LICENSE` in `livekit/agents`). We use the weights only inside
-    LiveKit Agents, never train anything, and ship the notice in the image
-    at `/licenses/livekit-model-license.txt`. S0 confirms the `v1-mini`
-    weights carry this licence and no other.
-  - **espeak-ng (GPL-3.0) is outside our distribution.** Kokoro's phonemiser
-    uses it. We run Kokoro-FastAPI as a separate, unmodified, digest-pinned
-    third-party image (or, for local development, installed from upstream on
-    the developer's machine), and talk to it over HTTP only. We never link
-    it, never put it in our images and never redistribute it. The licence
+  - **Named exception: the `livekit-local-inference` wheel** (0.3.2), which
+    declares `Apache-2.0 AND LicenseRef-LiveKit-Model`. It is binary only and
+    holds both the `v1-mini` turn-detector weights and the session's VAD
+    weights, which carry no separate notice. It is a mandatory dependency of
+    `livekit-agents` 1.9.x, so it is unavoidable with LiveKit Agents. Its
+    `MODEL_LICENSE` (the LiveKit Model License Agreement, SHA-256
+    `dfd8e206e8d2f207c6e4ca174600610287afc649005127dabe68be74ccf60348`)
+    permits use, reproduction and distribution only together with LiveKit
+    Agents and with the notice, and forbids using the model or its outputs to
+    develop other models. We use it only inside LiveKit Agents, train
+    nothing, and ship both licence files in the image under `/licenses/`.
+    The weights are pinned by the wheel's hash in `uv.lock`; X1's audit
+    names the package and checks the `MODEL_LICENSE` hash, so a changed
+    licence fails the gate.
+  - **espeak-ng (GPL-3.0) is outside our runtime image.** Kokoro's
+    phonemiser uses it. We run Kokoro-FastAPI as a separate, unmodified,
+    digest-pinned third-party image (or, for local development, installed
+    from upstream on the developer's machine), and talk to it over HTTP only.
+    We never link it and never put it in our runtime or conformance images.
+    **If we build a Kokoro engine image ourselves** for an architecture
+    upstream does not serve (§2.2), publishing it redistributes espeak-ng:
+    that image is then built reproducibly from the pinned upstream commit,
+    unmodified, published separately (`voice-runtime-engine-kokoro`), and
+    complies with GPL-3.0 for espeak-ng (its licence text and the
+    corresponding source, at the exact version, published beside the
+    image). The licence
     scan's scope is therefore our images and our lockfile, and engine images
     are excluded from it explicitly, with that reason recorded in the audit
     configuration; `test_runtime_image_has_no_espeak` checks our image.
@@ -1550,12 +1765,16 @@ token.
 
 - **Multi-stage.** Builder: the pinned Python slim image (by digest) with uv;
   installs locked dependencies into a venv with `--require-hashes`, copies
-  the source, compiles bytecode, and downloads the VAD and turn-detector
-  weights by checksum. Runtime: the same Python slim base by digest, with the
-  venv, weights and `/licenses` copied in, and `pip`, `setuptools` and the
-  package manager caches removed.
-- **No network at run time for models:** `HF_HUB_OFFLINE=1`; LiveKit's
-  preload uses the baked weights.
+  the source and compiles bytecode. The VAD and turn-detector weights come
+  inside the `livekit-local-inference` wheel, verified by its hash; nothing is
+  downloaded. Runtime: the same Python slim base by digest, with the venv and
+  `/licenses` copied in, and `pip`, `setuptools` and the package manager
+  caches removed.
+- **Multi-arch:** built natively for linux/amd64 and linux/arm64 and
+  published as one image index; every per-architecture manifest and the
+  index are signed and attested.
+- **No network at run time for models:** nothing to fetch, and
+  `HF_HUB_OFFLINE=1` as a second line of defence.
 - **Runs as** a fixed non-root UID/GID (10001), no capabilities.
 - **Reference Kubernetes settings** (`deploy/k8s/`): `runAsNonRoot`,
   `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, drop `ALL`
@@ -1634,10 +1853,11 @@ on any violation with a counted, content-free reason.
 | `voice_runtime.host.call.duration` | histogram (s) | `call` |
 | `voice_runtime.stream.reconnects` | counter | `cause` ∈ {idle, error, closed, renewal} |
 | `voice_runtime.utterances` | counter | `outcome` ∈ {posted, empty, stt_failed, not_delivered} |
-| `voice_runtime.playback.stops` | counter | `kind` ∈ {cut_off, dropped}, `cause` |
+| `voice_runtime.playback.stops` | counter | `kind` ∈ {cut_off, dropped}, `cause` (includes `turn_end`) |
 | `voice_runtime.barge_in.speech_duration` | histogram (s), boundaries 0.5, 0.75, 1, 1.5, 2, 3, 5 | — (barge-ins with under 1 s of speech are the buckets below 1, the false-cut signal) |
 | `voice_runtime.prompts.fixed` | counter | `prompt` |
 | `voice_runtime.events.unknown` | counter | — |
+| `voice_runtime.turn_detector.failures` | counter | — (local end-of-turn predictions that failed and became "end of turn after `min_delay`") |
 | `voice_runtime.engine.ready` | gauge | `engine` ∈ {stt, tts} |
 | `voice_runtime.telemetry.dropped_attributes` | counter | — |
 
@@ -1668,7 +1888,9 @@ Exemplars are off. Resource attributes are limited to `service.name`,
   formatted string. ruff's logging-format rules (`G`) forbid f-strings and
   `%` interpolation in log calls.
 - **Third-party log records** (livekit, httpx, connectrpc, aiohttp, uvicorn)
-  are capped at WARNING and rendered without their message: only logger
+  are capped at WARNING, **every `extra` field of `livekit.*` records is
+  dropped** (LiveKit puts content there, for example `lk.pii.user_input`),
+  and records are rendered without their message: only logger
   name, level and exception type, unless the record's *unformatted* template
   is on a reviewed allow-list of templates known to carry no content.
 - **Tracebacks** are rendered as frames (file, line, function) without the
@@ -1711,6 +1933,8 @@ Exemplars are off. Resource attributes are limited to `service.name`,
 | `fixtures` | render the synthetic test audio and update checksums | M6 |
 | `dev` | start LiveKit dev server, the engines, FakeHost and the worker on free ports; print them | M7 |
 | `e2e` | the end-to-end scenario and the canary | X3 |
+| `test-gpu` | the integration suite against the GPU engines, on a reference machine (§2.3) | G1 |
+| `load` | the R6 load test on a reference machine; writes the per-target report | R6 |
 | `image` | build the runtime and conformance images, lint and scan them, write image SBOMs | X2 |
 | `sbom` | CycloneDX SBOM from `uv.lock` | X2 |
 
@@ -1742,6 +1966,9 @@ the reference machine; whisper.cpp uses Metal there.
 
 ### 11.4 CI (GitHub Actions)
 
+- **Matrix:** every job runs on linux/amd64 and on linux/arm64 (native arm64
+  runners). Neither has a GPU; GPU suites run on the reference machines
+  (§2.3, §14 Q6).
 - `check` job, from S1: `mise install --locked`, then `mise run check`, on
   every pull request and push to `main`.
 - `integration` job, from S6b: `livekit-server` from mise, fake speech
@@ -1750,8 +1977,11 @@ the reference machine; whisper.cpp uses Metal there.
   `versions.lock.toml`) and the real-engine integration tests.
 - `e2e` job, from X3: `mise run e2e` on CPU engines; functional assertions
   with generous timeouts; latency is measured by R6, not asserted here.
-- `image` job, from X2: `mise run image` with scan; on tags, the release
-  workflow (§12).
+- `image` job, from X2: `mise run image` with scan, per architecture, then
+  the multi-arch index; on tags, the release workflow (§12).
+- `gpu` workflow, from G1: `workflow_dispatch` only, targeting a
+  self-hosted runner label per reference machine (`b300`, `dgx-spark`); it
+  stays manual until those runners exist.
 - All jobs required by branch protection on `main`; pull requests need one
   approving review; signed commits are required on `main`.
 
@@ -1764,9 +1994,16 @@ the reference machine; whisper.cpp uses Metal there.
   (§4.2). The release notes and the image label list every digest the
   release speaks.
 - **Artifacts per release:**
-  - `ghcr.io/laenenai/voice-runtime:<version>` and its digest;
-  - `ghcr.io/laenenai/voice-runtime-conformance:<version>` and its digest;
-  - CycloneDX SBOMs, SLSA provenance and cosign signatures for both images;
+  - `ghcr.io/laenenai/voice-runtime:<version>`, a multi-arch index
+    (linux/amd64, linux/arm64), and its digest;
+  - `ghcr.io/laenenai/voice-runtime-conformance:<version>`, multi-arch, and
+    its digest;
+  - `ghcr.io/laenenai/voice-runtime-engine-kokoro:<version>` only if we build
+    a Kokoro image ourselves (§9.4), with its GPL-3.0 source bundle;
+  - CycloneDX SBOMs, SLSA provenance and cosign signatures for every image,
+    per architecture and for the index;
+  - the R6 report per reference machine (sessions per GPU, p95) and the
+    GPU-suite runs the release relies on;
   - a `CHANGELOG.md` entry, including any contract change.
   No wheel, sdist or PyPI package: the image is the product, and an
   unsigned side artifact would be the weakest link (§14 Q4).
@@ -1787,14 +2024,14 @@ the reference machine; whisper.cpp uses Metal there.
 
 Each task is sized for one implementer and ends in one commit. Task plans
 (written by the lead from this section) carry exact tests and mutations.
-**38 tasks** in six phases. "∥" marks tasks that can run in parallel.
+**40 tasks** in six phases; S0 is done, 39 remain. "∥" marks tasks that can run in parallel.
 
 ### Phase 0: de-risk, then a walking skeleton
 
 | Id | Task | Depends on |
 |---|---|---|
-| S0 | **Spike** (`spikes/s0/`, findings in its README): with the pinned `livekit-agents`, prove (1) `on_user_turn_completed` + `StopResponse` with `llm=None` delivers each turn; (2) a local, audio-only `v1-mini` turn detector loads offline and makes no network call, and its weights' licence; (3) `SpeechHandle` reports full playout and interruption truthfully, including when interrupted in the last 100 ms; (4) transcription output and text input can be switched off, and nothing is published into the room. **If any fails, the design changes before any C-task.** | — |
-| S1 | Scaffold: `pyproject.toml` (uv workspace: root and `conformance/`), `uv.lock`, `mise.lock`, ruff, mypy strict, pytest config; tasks `fmt`, `fmt-check`, `lint` (ruff, import-linter, zizmor, neutrality), `typecheck`, `test`, `audit` (lock check, deny-list), `check`; CI `check` job; `SECURITY.md`; `README.md`. `check` passes. | — |
+| S0 | **Done** (branch `spike/s0`, `spikes/s0/REPORT.md`). Spike: (1) turn hook with `llm=None`: yes; (2) local audio-only `v1-mini`, offline: yes, with explicit selection and the `livekit-local-inference` licence; (3) truthful playout: from the sink's `playback_finished`, not `SpeechHandle`; (4) nothing published: yes with the full settings of §5.6. Its nine design consequences are applied in draft 2.2. | — |
+| S1 | Scaffold: `pyproject.toml` (uv workspace: root and `conformance/`), `uv.lock` with `livekit-agents` 1.9.1 and `livekit-local-inference` 0.3.2; `mise.lock` working with `mise install --locked` on macOS arm64, linux/amd64 and linux/arm64 (fixing S0's "failed to resolve uv for linux-arm64: lock-time provenance verification failed"); `livekit-server` from source commit `8a74bad9…` with per-platform checksums; ruff, mypy strict, pytest config; tasks `fmt`, `fmt-check`, `lint` (ruff, import-linter, zizmor, neutrality), `typecheck`, `test`, `audit` (lock check, deny-list), `check`; CI `check` job; `SECURITY.md`; `README.md`. `check` passes. | — |
 | S2 | Contract draft: protos, README with definitions and rules and the digest test vector, buf lint, `scripts/contract_digest.py`; `generate`, `gen-check`; `CONTRACT_DIGEST` | S1 |
 | S3 | `domain/`: `Content`, `Secret`, `Clock`/`FakeClock`, enums, ids, errors; redaction guard tests | S1 |
 | S4 | `config/` and the JSON log formatter with allow-list | S3 |
@@ -1823,11 +2060,11 @@ Order: C1 ∥ C4 ∥ C5 ∥ C6; C2 ∥ C3 after C1; C7 after C4–C6; C8 after C
 
 | Id | Task | Depends on |
 |---|---|---|
-| M1 | `versions.lock.toml`, `mise run engines`: whisper.cpp from its commit, Kokoro image by digest and native by commit, models by checksum; reference engine configs | S1 |
+| M1 | `versions.lock.toml`, `mise run engines`: whisper.cpp built from its commit for macOS (Metal), linux/amd64 + CUDA and linux/arm64 + CUDA with both compute capabilities; Kokoro images by digest per architecture, verified on both reference machines (else our own reproducible build, §9.4), native by commit; models by checksum; reference engine configs | S1 |
 | M2 | OpenAI-compatible STT adapter (`verbose_json`, fixed filename, scaled budget, LiveKit `max_retry=0`) + port suite | S3, M1 |
 | M3 | OpenAI-compatible TTS adapter (streamed PCM, first-audio budget) + port suite | S3, M1 |
-| M4a | LiveKit media adapter: local turn detector, playout → ledger, room filter (named microphone only), transcription and text I/O off, no cloud inference | C8, M2, M3 |
-| M4b | Interruption and presence: barge-in with the tunable minimum, `PERSON_AWAY`, `MEDIA_RECONNECTING`, room deleted; ending with the 5 s cap | M4a |
+| M4a | LiveKit media adapter with the exact settings of §5.6: explicit `v1-mini` and `mode="vad"`, refused environment, model assertion, failure counter; one item at a time, facts from `playback_finished`; room filter with the catch-all test and its defaults positive control; loopback-only test | C8, M2, M3 |
+| M4b | Interruption and presence: barge-in with the tunable minimum, `TURN_END` cuts below the minimum, items always interruptible, `PERSON_AWAY`, `MEDIA_RECONNECTING`, room deleted; ending with the 5 s cap | M4a |
 | M5 | Fixed prompts: `mise run prompts`, catalogue, checksum verification in `gen-check` and at start-up | M3 |
 | M6 | `mise run fixtures` and the synthetic audio set | M3 |
 | M7 | `mise run dev` with free ports and the 8080 guard | M1, S5, S6b |
@@ -1839,21 +2076,22 @@ Order: M1; then M2 ∥ M3; then M5 ∥ M6 ∥ M7; M4a after M2, M3, C8; M4b; M8.
 
 | Id | Task | Depends on |
 |---|---|---|
-| R1 | Readiness, `load_fnc`, session cap, engine probes | M4a |
+| R1 | Readiness, our own `load_fnc` (sessions, not CPU), `AgentServer` host and port from configuration, session cap, engine probes | M4a |
 | R2 | Drain per §7.4, including drain before a pass is held | M4b, M5 |
 | R3 | Metrics with the allow-list and its guard test | C8 |
 | R4 | Tracing: provider, `AllowListSpanProcessor`, `traceparent` join; LiveKit span filtering test | C8 |
-| R5 | Process hardening: third-party log capping and template allow-list, exception hooks, `RLIMIT_CORE` | S4, S6a |
-| R6 | Load test on the reference hardware; latency objective, memory, `MAX_SESSIONS` default | R1, M4b |
+| R5 | Process hardening: third-party log capping, `livekit.*` `extra` fields dropped, template allow-list, exception hooks, `RLIMIT_CORE` | S4, S6a |
+| R6 | `mise run load` on **each** reference machine (B300, DGX Spark): sessions per GPU at the p95 objective, p50/p95, client-side latency, barge-in reaction, memory per job process; the `MAX_SESSIONS` default per target; the published report | R1, M4b, G1 |
+| G1 | GPU suite: `mise run test-gpu`, the `gpu` workflow (manual dispatch, self-hosted runner labels), and the first run on both reference machines | M1, M4a |
 
-Order: R1 ∥ R3 ∥ R4 ∥ R5; R2 after R1; R6 last.
+Order: R1 ∥ R3 ∥ R4 ∥ R5 ∥ G1; R2 after R1; R6 last.
 
 ### Phase 4: security, supply chain, end to end
 
 | Id | Task | Depends on |
 |---|---|---|
-| X1 | `audit` completed: pip-audit, licence policy with the named exception and the engine-image exclusion, model licences, gitleaks | S1, M1 |
-| X2 | Containerfiles, hardening, `/licenses`, `mise run image`, trivy, SBOMs; image tests (no conformance package, no espeak) | M4b |
+| X1 | `audit` completed: pip-audit, licence policy with the named `livekit-local-inference` exception and its `MODEL_LICENSE` hash, the `openai` transitive exception, the engine-image exclusion, model licences, gitleaks | S1, M1 |
+| X2 | Containerfiles, hardening, `/licenses`, multi-arch (linux/amd64, linux/arm64) builds and index, `mise run image`, trivy, SBOMs; image tests (no conformance package, no espeak) | M4b |
 | X3 | E2E scenario and canary across every sink (§8.4); reference LiveKit config; CI `e2e` job | M4b, M5, M6, R4, R5 |
 | X4 | `FakeRuntime` as a LiveKit agent and the host-side runner; conformance image; `VoiceHostTestService` | C7, X2 |
 | X5 | CI `image` job; Renovate config; branch protection documented | X2, X3 |
@@ -1868,8 +2106,8 @@ Order: X1 ∥ X2 ∥ X3; X4 after X2; X5 last.
 | L2 | Contract acceptance: both leads review `voice-host-v1`; record the digest in `ACCEPTED.toml`; enable `buf breaking` against it | C7, X4, M8 |
 | L3 | `v0.1.0`; the first host runs host-side conformance and pins digest and image | L1, L2 |
 
-Count: 8 (phase 0) + 8 (phase 1) + 9 (phase 2) + 6 (phase 3) + 5 (phase 4)
-+ 3 (phase 5) = 38.
+Count: 8 (phase 0, S0 done) + 8 (phase 1) + 9 (phase 2) + 7 (phase 3, with G1)
++ 5 (phase 4) + 3 (phase 5) = 40 rows, of which S0 is done: 39 tasks to build.
 
 ### Left to the builder (within the rules above)
 
@@ -1883,16 +2121,12 @@ Count: 8 (phase 0) + 8 (phase 1) + 9 (phase 2) + 6 (phase 3) + 5 (phase 4)
 ## 14. Open questions for the owner
 
 1. **Licence.** *Decided by the owner: MIT.*
-2. **Hosted speech providers. Pending owner decision Q2.** The design does
-   not decide it. It keeps the engine a clean seam (§5.8): one engine per
-   direction per deployment, chosen by configuration, never switched
-   silently, invisible to the host contract. If the owner allows a vetted
-   hosted provider, adding one means: an adapter (the existing
-   OpenAI-compatible one, or a new one passing the same port suite); the
-   provider's data-processing agreement, region and no-retention terms
-   recorded in `deploy/`; an egress allow-list entry; its credential by file;
-   and its own integration and canary run (the canary then also proves the
-   worker sent nothing but the audio and text it must). No contract change.
+2. **Hosted speech providers.** *Decided by the owner: the deployment is
+   fully self-hosted, a promise the product makes.* v1 supports only
+   self-hosted engines, ships no hosted-provider adapter and documents no
+   provider as a production option. The engine port stays generic (§5.8):
+   one engine per direction per deployment, chosen by configuration, never
+   switched silently, and any other engine must pass the same port suite.
 3. **Sessions across worker restarts.** *Stands as recommended: no migration
    in v1.* On deploy, sessions get 5 minutes to finish, then a spoken notice
    and a clean end; the host starts a new session.
@@ -1903,6 +2137,13 @@ Count: 8 (phase 0) + 8 (phase 1) + 9 (phase 2) + 6 (phase 3) + 5 (phase 4)
 5. **STT engine on NVIDIA.** *Stands as recommended: whisper.cpp in v1*
    (§2.2), with faster-whisper reconsidered only if R6 misses the latency
    objective.
+6. **GPU runners (open infrastructure item).** GitHub-hosted runners have no
+   GPU, so the GPU suites and R6 run on the reference machines. *Recommend:*
+   one self-hosted runner per target (a B300 server and a DGX Spark),
+   ephemeral (one job per runner instance), on an isolated network, used
+   only by the manually dispatched `gpu` workflow and never by pull requests
+   from forks. Until they exist, a maintainer runs `mise run test-gpu` and
+   `mise run load` by hand and attaches the output to the release.
 
 ## 15. Sources
 
@@ -1945,6 +2186,14 @@ Checked on 2026-12-19.
 - [S14] RFC 8705, *OAuth 2.0 Mutual-TLS Client Authentication and
   Certificate-Bound Access Tokens*: <https://www.rfc-editor.org/rfc/rfc8705>
   (`cnf` / `x5t#S256`).
+- [S15] Task S0 spike report, `spikes/s0/REPORT.md` on branch `spike/s0`
+  (2026-12-19): turn hook with `llm=None`, `livekit-local-inference`
+  contents and licence, playout truth from `playback_finished`, the room I/O
+  settings, the cloud-resolution trap.
+- Kokoro-FastAPI README, "Prebuilt multiplatform images" (CUDA images for
+  linux/amd64 and linux/arm64): <https://github.com/remsky/Kokoro-FastAPI>.
+- PyPI, `livekit-local-inference` 0.3.2 files (manylinux aarch64 and x86_64
+  wheels): <https://pypi.org/project/livekit-local-inference/0.3.2/#files>.
 - whisper.cpp server source at the pinned tag:
   <https://github.com/ggml-org/whisper.cpp/blob/master/examples/server/server.cpp>
   (port 8080 default, `--inference-path`, `-pr`, `--convert`,
@@ -2004,3 +2253,21 @@ deviations recorded above were accepted.
 | 3 | Unbounded buffer before the first stream connection | §4.7: at most 64 events of 16 KiB and the 60 s window; new host-side `EndReason` `STREAM_NOT_OPENED`; §4.8; case `stream.unopened_buffer_bounded`. |
 | 4 | Margin by measured error rates | §4.5: missed and false overlaps per candidate margin, missed overlaps about 0 at p99 on both profiles, false-overlap rate published, natural gaps about 200 ms; task M8 rewritten. |
 | — | Completion must precede the answer | §4.5, §4.8: a confirming utterance needs the prompt's `ItemCompleted` with a lower `seq`; a missing report means ask again. |
+
+Draft 2.1 → draft 2.2: the S0 spike's design consequences and two owner
+decisions.
+
+| Source | Change |
+|---|---|
+| S0 consequence 1 | §2.1: `livekit-agents` 1.9.1, `livekit-local-inference` 0.3.2; Silero and turn-detector plugins dropped and deny-listed; S1. |
+| S0 consequence 2 | §5.6: the "Risk" paragraph replaced by the mechanism; explicit `version="v1-mini"` and `mode="vad"`; refused `LIVEKIT_DEV_MODE`, `LIVEKIT_REMOTE_EOT_URL`, `LIVEKIT_INFERENCE_*` (§6.1); model assertion; `turn_detector.failures` (§10.2); loopback-only test with positive control; `local_fallback` a no-op; 370–450 MB per job (§7.5). |
+| S0 consequence 3 | §9.4: the `livekit-local-inference` wheel is the named exception, with the `MODEL_LICENSE` SHA-256; Silero row removed; weights pinned by wheel hash; X1 names the package. |
+| S0 consequence 4 | §9.3, CONVENTIONS: `openai` as a named transitive exception, guarded by no-import rules, no LLM or tools, `llm_node` raising, egress allow-list. |
+| S0 consequence 5 | §5.6: the full settings block (`session_host=False`, `record=False`, `pre_connect_audio=False`, `tts_text_transforms=None`, explicit `aec_warmup_duration`, `user_away_timeout=None`, preemptive generation off, `TurnHandlingOptions`); `lk.agent.state` named as the one thing published; the catch-all test with a defaults positive control. |
+| S0 consequence 6 | §4.5, §5.4, §5.6: facts only from the sink's `playback_finished`; one item at a time; `duration_ms` from our sample count, `played_ms = min(position, duration)`; `cut_off` with `played_ms == duration_ms` allowed; near-end interrupt tests; barge-in reaction 0.83 s into M8 and §7.6. |
+| S0 consequence 7 | §4.5 `STOP_CAUSE_TURN_END`; §5.3; items always interruptible; R5 drops `livekit.*` `extra` fields (§10.4). |
+| S0 consequence 8 | §5.6, §6.2, §6.3: `AgentServer` host and port from configuration; §7.5: our own sessions-based `load_fnc`. |
+| S0 consequence 9 | §2.1, `mise.toml`, S1: `livekit-server` built from commit `8a74bad9688b94282ffb8f511a1f6645738886d1` with per-platform checksums; the `mise.lock` provenance failure fixed in S1. |
+| Task count | Draft 2 said 38 tasks; its table had 39. With G1 there are 40 rows, S0 done, 39 to build (§13). |
+| Owner: fully self-hosted | Front matter, §1, §1.2, §1.3 (new anti-goal "it leaves the deployment"), §5.8, §14 Q2 closed. |
+| Owner: hardware targets | §2.3 (B300 linux/amd64 production reference; DGX Spark GB10 linux/arm64 supported; Apple Silicon for development; what runs where); §2.1/§2.2 per-architecture engines; §7.6 both reference machines; R6 per target; G1 and `test-gpu`; multi-arch images (§9.5, §12); CI matrix (§11.4); §14 Q6. |
