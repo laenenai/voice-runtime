@@ -1,8 +1,10 @@
 # voice-runtime: design
 
-- **Status:** draft 2, 2026-12-19. Draft 1 (8f35801) was reviewed twice
+- **Status:** draft 2.1, 2026-12-19. Draft 1 (8f35801) was reviewed twice
   (an independent review and a host review), both "accept with changes";
-  this draft applies them. Appendix A maps each finding to its change.
+  draft 2 (93efc77) applied them, and the host's second look at draft 2
+  left four should-fix items, applied here. Appendix A maps each finding to
+  its change.
   Nothing is built before the runtime lead and the first host's lead accept
   this document and the contract text in §4. One question waits for the
   owner (§14 Q2), marked **pending owner decision Q2** where it applies.
@@ -315,13 +317,32 @@ The contract lives in `docs/contracts/voice-host-v1/`:
   pass copied out of the worker is useless without the worker's private key.
   - The worker sends the pass as `Authorization: Bearer <pass>` and never
     parses it.
-  - **Certificate rotation:** when the worker loads a new certificate, it
-    renews the pass of every live session at once, over a connection that
-    presents the new certificate. On `RenewPass` only, the host accepts a
-    current pass presented with a different certificate **if** that
-    certificate carries the same workload identity (SAN URI) the session was
-    redeemed with, and binds the new pass to it. All other calls require the
-    exact bound certificate.
+  - **Certificate rotation needs proof of the old key.** All workers of a
+    fleet share one workload identity, so "same identity" alone would let
+    any fleet certificate holding a stolen pass rebind it. Rebinding
+    therefore requires proof of possession of the **previously bound**
+    private key:
+    - when the worker loads a new certificate, it keeps the previous private
+      key in memory (as a `Secret`, never written anywhere) until every live
+      session has rebound, and renews the pass of every live session at once
+      over a connection that presents the new certificate;
+    - that `RenewPass` carries a `RebindProof`: the new certificate's SHA-256
+      thumbprint and a signature, made with the **old** private key, over the
+      domain-separated bytes
+      `"voice-host-v1/rebind\n" + session_id + "\n" + request_id + "\n" +
+      lowercase-hex(new thumbprint)`. The signature scheme follows the old
+      key's type: ECDSA P-256 with SHA-256 (DER), Ed25519, or RSA-PSS with
+      SHA-256;
+    - the host keeps the bound certificate's public key (not a secret) with
+      the session, verifies the signature against it, checks that the proof's
+      thumbprint equals the certificate presented on this call and that the
+      presented certificate carries the session's workload identity, and only
+      then binds the new pass to the new certificate;
+    - **no valid proof, no rebind:** the host refuses the call
+      (`UNAUTHENTICATED`). The worker cannot renew, and the session ends with
+      `PASS_LOST` when the old pass expires;
+    - all other calls, and `RenewPass` without a certificate change, require
+      the exact bound certificate and carry no proof.
 - **The reply stream** is served from `reply_stream_url`, returned by
   `RedeemClaim`. The worker accepts it only if it is `https` and its origin
   equals the configured `…_HOST_STREAM_ORIGIN`; otherwise it ends the session
@@ -353,9 +374,12 @@ host can refuse a contract it does not serve.
   - the claim is consumed atomically and redemption is rate-limited per
     caller and globally;
   - **idempotent by `request_id`:** a retry with the same `request_id`, the
-    same claim and the same workload identity within the claim's lifetime
-    returns the **same `session_id` and a freshly minted pass, which revokes
-    the earlier pass.** The host stores only a keyed hash of `request_id`
+    same claim, the same workload identity, **the same `agent_identity` and
+    the same `dispatch_id`** as the first redemption, within the claim's
+    lifetime, returns the **same `session_id` and a freshly minted pass,
+    which revokes the earlier pass.** A retry that differs in any of these
+    is refused like any other claim refusal. The host stores only a keyed
+    hash of `request_id`
     mapped to the session, for the claim's lifetime, and never stores passes
     at rest;
   - `person_away_seconds` tells the host how long the worker will wait for
@@ -364,7 +388,8 @@ host can refuse a contract it does not serve.
 
 **`RenewPass`**
 
-- Request: `session_id`, `request_id`. Response: `pass`, `pass_ttl_seconds`,
+- Request: `session_id`, `request_id`, and `rebind_proof` only after a
+  certificate rotation (§4.3). Response: `pass`, `pass_ttl_seconds`,
   `pass_expires_at` (information).
 - Rules: needs the current pass, bound per §4.3. The host renews only while
   the session is live, the room is live, **and** the agent identity from
@@ -427,6 +452,7 @@ ended"):
 | `WORKER_DRAINING` | worker | the worker is shutting down (deploy) |
 | `WORKER_ERROR` | worker | an internal error |
 | `WORKER_LOST` | host | the agent participant left the room before any `EndSession` |
+| `STREAM_NOT_OPENED` | host | the worker never opened the reply stream within the buffer bounds (§4.7) |
 
 **Times** are `google.protobuf.Timestamp` in UTC, truncated to microseconds.
 **Ids** the worker creates are UUIDv7. **Ids** the host creates
@@ -492,9 +518,20 @@ enum StopCause {
     (typically 100–400 ms).
   So a host that wants "the answer came after the read-back finished" MUST
   apply a margin: for example, treat the answer as overlapping when
-  `speech_started_at - last_completed_at` is below the margin. The contract
-  recommends at least 500 ms; task M8 measures the real skew and the
-  recommendation is updated from it.
+  `speech_started_at - last_completed_at` is below the margin.
+- **The margin is set by measurement, with safety first.** Task M8 measures,
+  for each candidate margin, both error rates on the echo-heavy and
+  car-network profiles:
+  - **missed overlaps** (unsafe): the person really started before hearing
+    the end, but the margin calls it "after";
+  - **false overlaps** (annoying): the person answered after the end, but the
+    margin calls it overlapping and the host must ask again.
+  The recommended margin is the smallest one that makes missed overlaps about
+  zero at p99 on both profiles; the contract publishes it together with the
+  false-overlap rate it causes. Natural response gaps in conversation are
+  about 200 ms, so a margin well above that will make some prompt answers
+  look like overlaps; that cost is accepted and made visible, not hidden.
+  Until M8 reports, the provisional recommendation is at least 500 ms.
 - **Truthfulness is a conformance rule** (`VH-PLAY-*`): the worker never
   reports completion for an item that was cut off, dropped or never started;
   every item it accepted ends in exactly one of completed, cut off or
@@ -505,6 +542,11 @@ enum StopCause {
   prompt, `playing_item_id` is empty, the margin holds, and the text matches
   the host's own phrase rule. The runtime never sees or implements such a
   rule.
+- **Ordering rule for confirmations (host MUST):** a host that treats an
+  utterance as confirming a read-back MUST also have received that prompt's
+  `ItemCompleted` report with a `seq` lower than the utterance's `seq`. If
+  the report is missing (for example lost after its retries), the host does
+  not confirm and asks again: the failure is safe.
 - **The requirement "an answer counts only after the read-back finished"
   is met by these facts**, not by the worker holding utterances back. The
   worker posts every utterance as soon as it has the text; it never delays,
@@ -544,6 +586,11 @@ proto-JSON `ReplyEvent`.
   replay.**
 - The host keeps every event until the first connection, and then at least
   60 s of events.
+- **Until the first connection, the host's buffer is bounded:** at most 64
+  events of at most 16 KiB each (the §4.7 limits), and no longer than the
+  worker's `AWAITING_PERSON` window (60 s from redemption). If either bound
+  is exceeded before the worker connects, the host ends the session with
+  `STREAM_NOT_OPENED` and discards the buffer.
 - Duplicates (an id at or below the last processed) are dropped by the
   worker.
 
@@ -600,7 +647,11 @@ observable ones.
   authorises only this session's calls and stream; never stored at rest.
 - **Stream:** serves only this session's person; requires the client
   certificate; closes when its pass expires or is revoked; pings at least
-  every 10 s; replays per §4.7.
+  every 10 s; replays per §4.7; bounds its buffer before the first
+  connection (§4.7).
+- **Rebind:** only with a valid `RebindProof` from the previously bound key
+  (§4.3).
+- **Confirmations,** if the host has them: the ordering rule of §4.5.
 - **Session end on its own:** from its own deadline, a reconcile timer, and
   LiveKit webhooks.
   - **Webhooks may only shorten a session, never extend one.** Each webhook
@@ -633,7 +684,7 @@ keys off the code.
 | Situation | Code | Detail | Worker does |
 |---|---|---|---|
 | Claim refused for any reason (used, expired, wrong binding, room not live, agent not in room) | `PERMISSION_DENIED` | none, deliberately: the refusal must not say which check failed | leave the room; no retry |
-| Pass expired, revoked, or presented with the wrong certificate | `UNAUTHENTICATED` | none | stop; `PASS_LOST` |
+| Pass expired, revoked, presented with the wrong certificate, or a rebind without a valid proof | `UNAUTHENTICATED` | none | stop; `PASS_LOST` |
 | Session no longer live | `FAILED_PRECONDITION` | `SESSION_ENDED` | stop; `HOST_ENDED` |
 | Contract not served | `FAILED_PRECONDITION` | `CONTRACT_UNSUPPORTED` | stop; `HOST_PROTOCOL_ERROR` |
 | Request invalid | `INVALID_ARGUMENT` | none | no retry; a bug, counted |
@@ -685,12 +736,13 @@ Representative cases (the full list is task C7's):
 | Id | Side | Checks |
 |---|---|---|
 | `claim.single_use` | both | a second redemption with a new `request_id` is refused |
-| `claim.idempotent_retry` | both | the same `request_id` returns the same session and a new pass; the earlier pass is refused afterwards |
+| `claim.idempotent_retry` | both | the same `request_id` returns the same session and a new pass; the earlier pass is refused afterwards; the same `request_id` with a different `agent_identity`, or a different `dispatch_id`, is refused |
 | `claim.agent_not_in_room` | host | a valid claim from a worker not in the room is refused |
 | `claim.opaque_refusal` | host | expired, reused, wrong-room and not-in-room refusals are byte-identical |
 | `pass.max_lifetime` | host | `pass_ttl_seconds ≤ 300` |
 | `pass.cert_bound` | host | the pass with another certificate of the same identity is refused on every call except `RenewPass` |
-| `pass.rebind_on_rotation` | both | after rotation, `RenewPass` with the new certificate succeeds and binds the new pass to it |
+| `pass.rebind_on_rotation` | both | after rotation, `RenewPass` with the new certificate and a valid `RebindProof` succeeds and binds the new pass to it |
+| `pass.rebind_requires_old_key` | host | a rebind with a fleet certificate of the same identity but no proof, a proof signed by another key, a proof over another thumbprint or another `request_id` is refused; the session then ends with `PASS_LOST` at the old pass's expiry |
 | `pass.renew_after_end` | host | renewal after end is refused |
 | `pass.renew_agent_gone` | host | renewal after the agent left the room is refused |
 | `utterance.idempotent` | both | a repeated `utterance_id` is a no-op |
@@ -708,6 +760,7 @@ Representative cases (the full list is task C7's):
 | `stream.replay_complete` | both | reconnect with `Last-Event-ID` gets every later event once |
 | `stream.gone` | both | `410` ends the session with `STREAM_LOST` |
 | `stream.closed_on_revoke` | host | the stream closes when its pass expires or is revoked |
+| `stream.unopened_buffer_bounded` | host | with no stream connection, a 65th event or the end of the 60 s window ends the session with `STREAM_NOT_OPENED` |
 | `stream.reconnect_after_renewal` | both | after renewal the worker reconnects with the new pass and loses no event |
 | `stream.requires_cert` | host | the stream refuses a connection without the bound certificate |
 | `limits.oversize_event` | runtime | a 17 KiB event ends the session with `HOST_PROTOCOL_ERROR` |
@@ -856,7 +909,9 @@ session itself (`WORKER_LOST`).
 - **Pass renewal** at 60 % of the pass's TTL from receipt, ±10 % jitter; also
   at once after a certificate rotation (§4.3). Success → reconnect the stream
   with the new pass (§4.7). A refusal (`UNAUTHENTICATED`) →
-  `ENDING(PASS_LOST)`; `SESSION_ENDED` → `ENDING(HOST_ENDED)`; transient
+  `ENDING(PASS_LOST)`, except a refused rebind: the session then keeps using
+  the old certificate and pass, and ends with `PASS_LOST` when that pass
+  expires; `SESSION_ENDED` → `ENDING(HOST_ENDED)`; transient
   failures retry until 5 s before expiry, then `ENDING(PASS_LOST)`.
 - **Deadline:** `min(session_ttl, VOICE_RUNTIME_MAX_SESSION_SECONDS)` from
   receipt → `ENDING(DEADLINE)`. The worker enforces the host's lifetime
@@ -1373,6 +1428,7 @@ measurement.
 | mTLS workload certificate | file, reloaded | platform-rotated (hours) | proves "a voice worker of this fleet"; grants nothing alone |
 | LiveKit API key and secret | file | long-lived, rotated by the operator | a key pair **dedicated to this worker fleet**, so it can be revoked without touching the host's. LiveKit keys are not scopable; this is the worker's broadest credential and the reason it never leaves the process. |
 | Claim code | memory, until redeemed | ≤ 60 s, single use | one session, room, dispatch, and an agent in that room |
+| Previous private key after rotation | memory only | until every live session has rebound | signs `RebindProof`s, nothing else |
 | Pass | memory | ≤ 300 s, renewed | one session's calls and stream; bound to the certificate |
 | Engine API keys | file | operator-rotated | one engine |
 
@@ -1775,7 +1831,7 @@ Order: C1 ∥ C4 ∥ C5 ∥ C6; C2 ∥ C3 after C1; C7 after C4–C6; C8 after C
 | M5 | Fixed prompts: `mise run prompts`, catalogue, checksum verification in `gen-check` and at start-up | M3 |
 | M6 | `mise run fixtures` and the synthetic audio set | M3 |
 | M7 | `mise run dev` with free ports and the 8080 guard | M1, S5, S6b |
-| M8 | Barge-in measurement on echo-heavy synthetic audio: false-cut rate against `BARGE_IN_MIN_SPEECH_S`, and the playout/VAD timing skew that sets §4.5's recommended margin; report and constant update | M4b, M6 |
+| M8 | Barge-in and margin measurement on echo-heavy and car-network profiles: false-cut rate against `BARGE_IN_MIN_SPEECH_S`; for each candidate confirmation margin, the missed-overlap and false-overlap rates; the recommended margin (missed overlaps about 0 at p99) and its false-overlap rate published in the contract README; constant updates | M4b, M6 |
 
 Order: M1; then M2 ∥ M3; then M5 ∥ M6 ∥ M7; M4a after M2, M3, C8; M4b; M8.
 
@@ -1923,7 +1979,7 @@ Independent review:
 | 21 | Plan order and count | C7 after C4–C6; S6 and M4 split; `gen-check` verifies audio by checksum; 38 tasks. |
 | — | Neutral definitions | Front matter and §4.1: "pass" and "service-caller listener" defined in the contract README. |
 
-Host review:
+Host review (round one):
 
 | # | Change |
 |---|---|
@@ -1937,3 +1993,14 @@ Host review:
 | S12 | §4.8: join-only client token, SDK reconnect first, rejoin after it fails. |
 | N9 | §4.7 host guidance. |
 | B10 | §14 Q2 held for the owner. |
+
+Host review, second look at draft 2 (draft 2 → draft 2.1). The four
+deviations recorded above were accepted.
+
+| # | Finding | Change |
+|---|---|---|
+| 1 | Rebind with "same SAN" lets any fleet certificate rebind a stolen pass | §4.3: `RebindProof` signed with the previously bound private key over (session id, request id, new thumbprint); worker keeps the old key in memory until all sessions rebound; no proof, no rebind, `PASS_LOST` at old pass expiry; §9.1; case `pass.rebind_requires_old_key`. |
+| 2 | Idempotent retry must match the first redemption | §4.4: same `agent_identity` and `dispatch_id` required; negative cases added to `claim.idempotent_retry`. |
+| 3 | Unbounded buffer before the first stream connection | §4.7: at most 64 events of 16 KiB and the 60 s window; new host-side `EndReason` `STREAM_NOT_OPENED`; §4.8; case `stream.unopened_buffer_bounded`. |
+| 4 | Margin by measured error rates | §4.5: missed and false overlaps per candidate margin, missed overlaps about 0 at p99 on both profiles, false-overlap rate published, natural gaps about 200 ms; task M8 rewritten. |
+| — | Completion must precede the answer | §4.5, §4.8: a confirming utterance needs the prompt's `ItemCompleted` with a lower `seq`; a missing report means ask again. |
